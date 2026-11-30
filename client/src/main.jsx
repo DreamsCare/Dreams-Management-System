@@ -1,0 +1,935 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { BrowserRouter, Routes, Route, NavLink, Navigate, useNavigate } from 'react-router-dom';
+import {
+  LayoutDashboard, Package, ShoppingCart, ClipboardList, Users, WalletCards,
+  CalendarDays, CheckSquare, Megaphone, FileText, BarChart3, Settings,
+  Warehouse, ArrowLeftRight, Bell, LogOut, Menu, Search, Plus, ChevronDown,
+  RefreshCw, ShieldAlert, CreditCard, Trash2, Edit3, Users as UsersIcon,
+  Receipt, ClipboardCheck
+} from 'lucide-react';
+import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
+import './styles.css';
+
+const API = '/api';
+const BRAND_LOGO = import.meta.env.DEV ? '/public/logo-gold-ohne-text.png' : '/logo-gold-ohne-text.png';
+const getToken = () => localStorage.getItem('dreams_token');
+async function api(path, options = {}) {
+  const res = await fetch(API + path, {
+    ...options,
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${getToken()}`, ...(options.headers || {}) },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const error = new Error(data.error || 'Request failed');
+    error.data = data;
+    throw error;
+  }
+  return data;
+}
+
+function Login({ setUser }) {
+  const [email,setEmail]=useState('');
+  const [password,setPassword]=useState('');
+  const [error,setError]=useState('');
+  const [loading,setLoading]=useState(false);
+  const navigate=useNavigate();
+  async function submit(e){
+    e.preventDefault(); setLoading(true);setError('');
+    try {
+      const data=await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email,password})}).then(r=>r.json());
+      if(!data.token) throw new Error(data.error||'Login failed');
+      localStorage.setItem('dreams_token',data.token);localStorage.setItem('dreams_user',JSON.stringify(data.user));
+      setUser(data.user);navigate('/');
+    } catch(e){setError(e.message);} finally{setLoading(false);}
+  }
+  return <main className="login-page">
+    <section className="login-brand"><img className="brand-icon hero" src={BRAND_LOGO} alt="Dreams Sanitary Panties"/><h1>Dreams</h1><p>Sanitary Panties · Business Management</p></section>
+    <form className="login-card" onSubmit={submit}>
+      <div className="login-icon"><img className="brand-icon" src={BRAND_LOGO} alt=""/></div>
+      <h2>Welcome back</h2><p>Sign in to manage company operations</p>
+      {error&&<div className="alert">{error}</div>}
+      <label>Email address<input type="email" value={email} onChange={e=>setEmail(e.target.value)} required /></label>
+      <label>Password<input type="password" value={password} onChange={e=>setPassword(e.target.value)} required /></label>
+      <button className="primary full" disabled={loading}>{loading?'Signing in…':'Sign in'}</button>
+    </form>
+  </main>;
+}
+
+const nav=[
+  {label:'Overview',to:'/',icon:LayoutDashboard,permission:'dashboard.read'},
+  {label:'POS',to:'/pos',icon:ShoppingCart,permission:'pos.use'},
+  {label:'Inventory',to:'/inventory',icon:Package,permission:'inventory.read'},
+  {label:'Stock adjustments',to:'/stock-adjustments',icon:ShieldAlert,permission:'stock-adjustments.read'},
+  {label:'Stocktaking',to:'/stocktaking',icon:ClipboardList,permission:'stocktaking.read'},
+  {label:'Stock transfers',to:'/transfers',icon:ArrowLeftRight,permission:'transfers.read'},
+  {label:'Orders',to:'/orders',icon:ClipboardList,permission:'orders.read'},
+  {label:'Receipts',to:'/receipts',icon:Receipt,permission:'receipts.read'},
+  {label:'Returns',to:'/returns',icon:Trash2,permission:'finance.read'},
+  {label:'Customers',to:'/customers',icon:Users,permission:'customers.read'},
+  {label:'Finance',to:'/finance',icon:WalletCards,permission:'finance.read'},
+  {label:'Employees',to:'/employees',icon:UsersIcon,permission:'employees.read'},
+  {label:'Attendance',to:'/attendance',icon:CalendarDays,permission:'attendance.read'},
+  {label:'Leave',to:'/leave',icon:CheckSquare,permission:'leave.read'},
+  {label:'Calendar',to:'/calendar',icon:CalendarDays,permission:'calendar.read'},
+  {label:'Tasks',to:'/tasks',icon:CheckSquare,permission:'tasks.read'},
+  {label:'Projects',to:'/projects',icon:Package,permission:'projects.read'},
+  {label:'Announcements',to:'/announcements',icon:Megaphone,permission:'announcements.read'},
+  {label:'Documents',to:'/documents',icon:FileText,permission:'documents.read'},
+  {label:'Reports',to:'/reports',icon:BarChart3,permission:'reports.read'},
+  {label:'Audit controls',to:'/audit',icon:ClipboardCheck,permission:'settings.manage'},
+  {label:'Pricing',to:'/pricing',icon:CreditCard,permission:'pricing.read'},
+  {label:'Role permissions',to:'/role-permissions',icon:Bell,permission:'settings.manage'},
+  {label:'Settings',to:'/settings',icon:Settings,permission:'settings.manage'},
+];
+function Shell({user,setUser,permissions,children}) {
+  const [open,setOpen]=useState(false);const navigate=useNavigate();
+  function logout(){localStorage.clear();setUser(null);navigate('/login');}
+  const mobileNav=nav.filter(item=>['/','/pos','/orders','/inventory'].includes(item.to)&&permissions.includes(item.permission));
+  return <div className="shell">
+    {open&&<button className="sidebar-backdrop" aria-label="Close navigation" onClick={()=>setOpen(false)}/>}
+    <aside id="main-navigation" className={open?'sidebar open':'sidebar'}>
+      <div className="side-brand"><img className="brand-icon sidebar-logo" src={BRAND_LOGO} alt=""/><div><strong>Dreams</strong><span>Sanitary Panties · BMS</span></div></div>
+      <nav>{nav.filter(item=>permissions.includes(item.permission)).map(n=>{const Icon=n.icon;return <NavLink key={n.to} to={n.to} end={n.to==='/'} onClick={()=>setOpen(false)}><Icon size={18}/><span>{n.label}</span></NavLink>})}</nav>
+      <button className="logout" onClick={logout}><LogOut size={18}/>Sign out</button>
+    </aside>
+    <section className="workspace">
+      <header className="topbar"><button className="menu" aria-label={open?'Close navigation':'Open navigation'} aria-expanded={open} aria-controls="main-navigation" onClick={()=>setOpen(!open)}><Menu/></button>
+        <div className="search"><Search size={17}/><input placeholder="Search customers, orders, products…" /></div>
+        <button className="icon-btn"><Bell size={19}/><i/></button>
+        <div className="profile"><div className="avatar">{user.name?.[0]}</div><div><strong>{user.name}</strong><span>{user.role}</span></div><ChevronDown size={15}/></div>
+      </header>
+      <main className="content">{children}</main>
+      <nav className="mobile-nav" aria-label="Main navigation">
+        {mobileNav.map(item=>{const Icon=item.icon;return <NavLink key={item.to} to={item.to} end={item.to==='/'}><Icon size={19}/><span>{item.label==='Overview'?'Home':item.label}</span></NavLink>})}
+        <button type="button" aria-expanded={open} aria-controls="main-navigation" onClick={()=>setOpen(!open)}><Menu size={19}/><span>More</span></button>
+      </nav>
+    </section>
+  </div>;
+}
+
+function PageHeader({title,subtitle,action}){return <div className="page-header"><div><h1>{title}</h1>{subtitle&&<p>{subtitle}</p>}</div>{action}</div>}
+function EmptyTable({title='No records found'}){return <div className="empty"><Package/><h3>{title}</h3></div>}
+function Modal({title,onClose,children,className=''}){return <div className={`modal-backdrop${className?` ${className}-backdrop`:''}`}><section className={`modal ${className}`}><header><h2>{title}</h2><button onClick={onClose}>×</button></header><div>{children}</div></section></div>}
+function ReceiptSlip({receipt,paperWidth,onPaperWidthChange,onPrint}){
+  const money=value=>`KSh ${Number(value||0).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2})}`;
+  const timestamp=new Date(receipt.created_at);
+  return <>
+    <label className="receipt-paper-control">Receipt printer paper width<select value={paperWidth} onChange={e=>onPaperWidthChange(e.target.value)}><option value="58">58 mm</option><option value="80">80 mm</option></select></label>
+    <div className={`receipt-print receipt-paper-${paperWidth}`}>
+      <header><h2>{receipt.companyProfile?.name||'Dreams Sanitary Panties'}</h2>
+        <p>{receipt.companyProfile?.phone||''}{receipt.companyProfile?.email?` · ${receipt.companyProfile.email}`:''}</p>
+        {receipt.companyProfile?.address&&<p>{receipt.companyProfile.address}</p>}
+        <strong>SALES RECEIPT</strong>
+      </header>
+      <div className="receipt-meta">
+        <span><b>Receipt</b>{receipt.receipt_number}</span>
+        <span><b>Date / time</b>{Number.isNaN(timestamp.getTime())?'—':timestamp.toLocaleString(undefined,{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false})}</span>
+        <span><b>Location</b>{receipt.location_name||receipt.locationName||'—'}</span>
+        <span><b>Cashier</b>{receipt.cashier_name||receipt.cashierName||'—'}</span>
+        <span><b>Customer</b>{receipt.customer_name||receipt.customerName||'Walk-in customer'}</span>
+      </div>
+      <table className="receipt-items"><thead><tr><th>Item</th><th>Qty</th><th>Amount</th></tr></thead><tbody>
+        {(receipt.items||[]).map((item,index)=><tr key={item.id||index}>
+          <td><strong>{item.name||'Item'}</strong>{item.size&&<small>{item.size}</small>}<small>{money(item.unitPrice)} each</small></td>
+          <td>{item.quantity}</td><td>{money(Number(item.quantity)*Number(item.unitPrice))}</td>
+        </tr>)}
+      </tbody></table>
+      <div className="receipt-total">
+        <span>Subtotal</span><b>{money(receipt.subtotal)}</b>
+        <span>Discount</span><b>{money(receipt.discount)}</b>
+        <strong>Total</strong><strong>{money(receipt.total)}</strong>
+      </div>
+      <div className="receipt-payments">{(receipt.payments||[]).map((payment,index)=><p key={payment.id||index}>{payment.method}: {money(payment.amount)}</p>)}</div>
+      <p>Amount paid: {money(receipt.amountPaid)} · Balance due: {money(receipt.balanceDue)}</p>
+      <p className="receipt-thanks">Thank you for choosing Dreams Sanitary Panties.</p>
+      <button className="primary" type="button" onClick={onPrint}>Print / reprint receipt</button>
+    </div>
+  </>;
+}
+
+function Dashboard(){
+  const [data,setData]=useState(null);const [error,setError]=useState('');
+  const [announcements,setAnnouncements]=useState([]);const [announcementError,setAnnouncementError]=useState('');
+  useEffect(()=>{api('/dashboard').then(setData).catch(e=>setError(e.message));api('/announcements').then(setAnnouncements).catch(e=>setAnnouncementError(e.message));},[]);
+  const chart=data?.salesTrend?.length ? data.salesTrend : [];
+  if(error)return <div className="alert">{error}</div>;
+  return <>
+    <PageHeader title="Good morning" subtitle="Here is what is happening with Dreams today." action={<button className="primary" onClick={()=>location.href='/reports'}><BarChart3 size={17}/>View reports</button>}/>
+    <div className="kpis">
+      <article><span>Today's sales</span><strong>KSh {Number(data?.sales?.today_sales||0).toLocaleString()}</strong><small className="positive">Live revenue</small></article>
+      <article><span>Total stock</span><strong>{Number(data?.totalPacks||0).toLocaleString()} packs</strong><small>Across all locations</small></article>
+      <article><span>Transactions today</span><strong>{data?.sales?.today_transactions||0}</strong><small>Completed sales</small></article>
+      <article><span>Low stock alerts</span><strong>{data?.lowStockCount||0}</strong><small className={data?.lowStockCount?'negative':''}>Requires attention</small></article>
+    </div>
+    <div className="dashboard-grid">
+      <section className="card chart-card"><header><div><h3>Sales trend</h3><p>Revenue for the last 7 days</p></div><select><option>Last 7 days</option></select></header>
+        <ResponsiveContainer width="100%" height={260}><AreaChart data={chart}><defs><linearGradient id="sales" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="#b28a3e" stopOpacity={0.35}/><stop offset="95%" stopColor="#b28a3e" stopOpacity={0}/></linearGradient></defs><CartesianGrid strokeDasharray="3 3" vertical={false}/><XAxis dataKey="name"/><YAxis/><Tooltip/><Area type="monotone" dataKey="sales" stroke="#642441" strokeWidth={3} fill="url(#sales)"/></AreaChart></ResponsiveContainer>
+      </section>
+      <section className="card"><header><div><h3>Order status</h3><p>Current fulfilment pipeline</p></div></header>
+        <div className="status-list">{(data?.orderStatuses?.length?data.orderStatuses:[{status:'New',count:0},{status:'Processing',count:0},{status:'Completed',count:0}]).map(o=><div key={o.status}><span>{o.status}</span><strong>{o.count}</strong></div>)}</div>
+      </section>
+    </div>
+    <section className="card dashboard-announcements"><header><div><h3>Company announcements</h3><p>Updates visible to everyone in the system</p></div><button className="secondary" onClick={()=>location.href='/announcements'}>Open announcements</button></header>
+      {announcementError?<div className="alert">{announcementError}</div>:announcements.slice().reverse().slice(0,3).map(announcement=><article key={announcement.id}><strong>{announcement.title}</strong><p>{announcement.body}</p><small>{announcement.published_name||'Management'} · {new Date(announcement.published_at).toLocaleString()}</small></article>)}
+      {!announcementError&&!announcements.length&&<p>No company announcements yet.</p>}
+    </section>
+  </>;
+}
+
+function Inventory(){
+  const [rows,setRows]=useState([]);const [locations,setLocations]=useState([]);const [location,setLocation]=useState('');const [show,setShow]=useState(false);
+  const [products,setProducts]=useState([]);const [form,setForm]=useState({productId:'',quantity:'',reference:'',notes:''});
+  async function load(){const [i,l,p]=await Promise.all([api(location?'/inventory?locationId='+location:'/inventory'),api('/locations'),api('/products')]);setRows(i);setLocations(l);setProducts(p);}
+  useEffect(()=>{load()},[location]);
+  async function stockIn(e){e.preventDefault();await api('/inventory/stock-in',{method:'POST',body:JSON.stringify({locationId:location||locations[0]?.id,reference:form.reference,notes:form.notes,items:[{productId:form.productId,quantity:Number(form.quantity)}]})});setShow(false);load();}
+  return <>
+    <PageHeader title="Inventory" subtitle="Monitor pack-level stock across every location." action={<button className="primary" onClick={()=>setShow(true)}><Plus size={17}/>Stock in</button>}/>
+    <div className="toolbar"><select value={location} onChange={e=>setLocation(e.target.value)}><option value="">All locations</option>{locations.map(l=><option key={l.id} value={l.id}>{l.name}</option>)}</select><button className="secondary">Export</button></div>
+    <section className="table-card"><table><thead><tr><th>Product</th><th>Location</th><th>Available</th><th>Reserved</th><th>Reorder level</th><th>Status</th></tr></thead><tbody>{rows.map(r=><tr key={r.location_id+r.product_id}><td><strong>{r.name}</strong><small>{r.code}</small></td><td>{r.location_name}</td><td>{r.quantity-r.reserved_quantity}</td><td>{r.reserved_quantity}</td><td>{r.reorder_level}</td><td><span className={'badge '+((r.quantity-r.reserved_quantity)<=r.reorder_level?'danger':'success')}>{(r.quantity-r.reserved_quantity)<=r.reorder_level?'Low':'Healthy'}</span></td></tr>)}</tbody></table>{!rows.length&&<EmptyTable/>}</section>
+    {show&&<Modal title="Record stock in" onClose={()=>setShow(false)}><form className="form-grid" onSubmit={stockIn}>
+      <label>Location<select value={location} onChange={e=>setLocation(e.target.value)}><option value="">Select location</option>{locations.map(l=><option key={l.id} value={l.id}>{l.name}</option>)}</select></label>
+      <label>Product<select value={form.productId} onChange={e=>setForm({...form,productId:e.target.value})} required><option value="">Select product</option>{products.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
+      <label>Pack quantity<input type="number" min="1" value={form.quantity} onChange={e=>setForm({...form,quantity:e.target.value})} required/></label>
+      <label>Reference<input value={form.reference} onChange={e=>setForm({...form,reference:e.target.value})}/></label>
+      <label className="span">Notes<textarea value={form.notes} onChange={e=>setForm({...form,notes:e.target.value})}/></label>
+      <div className="form-actions span"><button type="button" className="secondary" onClick={()=>setShow(false)}>Cancel</button><button className="primary">Save stock in</button></div>
+    </form></Modal>}
+  </>;
+}
+
+function POS(){
+  const [products,setProducts]=useState([]);const [cartons,setCartons]=useState([]);const [locations,setLocations]=useState([]);const [customers,setCustomers]=useState([]);const [methods,setMethods]=useState([]);const [company,setCompany]=useState({});
+  const [location,setLocation]=useState('');const [saleType,setSaleType]=useState('RETAIL');const [customer,setCustomer]=useState('');const [cart,setCart]=useState([]);const [method,setMethod]=useState('Cash');const [paid,setPaid]=useState('');const [discount,setDiscount]=useState('0');const [creditRemainder,setCreditRemainder]=useState(false);
+  const [session,setSession]=useState(null);const [sessions,setSessions]=useState([]);const [creditSales,setCreditSales]=useState([]);const [creditSale,setCreditSale]=useState(null);const [collection,setCollection]=useState({method:'Cash',amount:''});const [openingCash,setOpeningCash]=useState('');const [actualCash,setActualCash]=useState('');const [movement,setMovement]=useState({type:'out',amount:'',reason:''});
+  const [message,setMessage]=useState('');const [isError,setIsError]=useState(false);const [receipt,setReceipt]=useState(null);const [paperWidth,setPaperWidth]=useState('80');
+  const user=JSON.parse(localStorage.getItem('dreams_user')||'{}');
+  const supervisor=['System Administrator','Managing Director','Operations Manager','Finance Officer'].includes(user.role);
+  async function refreshSession(){const [current,all,sales]=await Promise.all([api('/cashier-sessions/current'),api('/cashier-sessions'),api('/sales')]);setSession(current);setSessions(all);setCreditSales(sales.filter(s=>Number(s.balanceDue)>0));if(current?.locationId)setLocation(current.locationId);}
+  useEffect(()=>{Promise.all([api('/products'),api('/cartons'),api('/locations'),api('/customers'),api('/payment-methods'),api('/company-profile'),api('/cashier-sessions/current'),api('/cashier-sessions'),api('/sales')]).then(([p,c,l,cs,pm,cp,current,all,sales])=>{setProducts(p);setCartons(c);setLocations(l);setCustomers(cs);setMethods(pm);setCompany(cp);setLocation(current?.locationId||l[0]?.id||'');setMethod(pm[0]?.name||'Cash');setSession(current);setSessions(all);setCreditSales(sales.filter(s=>Number(s.balanceDue)>0));}).catch(e=>{setIsError(true);setMessage(e.message)});},[]);
+  function addProduct(p){setCart(x=>[...x,{key:`${p.id}-${Date.now()}-${Math.random()}`,productId:p.id,cartonId:null,name:p.name,size:p.size||'',unit:'Pack',quantity:1,unitPrice:saleType==='RETAIL'?Number(p.retail_price):Number(p.wholesale_price)}]);}
+  function addCarton(c){setCart(x=>[...x,{key:`${c.id}-${Date.now()}-${Math.random()}`,productId:null,cartonId:c.id,name:c.name,size:'',unit:'Carton',quantity:1,unitPrice:Number(c.price)}]);}
+  const subtotal=cart.reduce((s,i)=>s+Number(i.quantity)*Number(i.unitPrice),0);
+  const total=Math.max(0,subtotal-Number(discount||0));
+  function notify(text,error=false){setMessage(text);setIsError(error);}
+  async function openSession(e){e.preventDefault();try{await api('/cashier-sessions',{method:'POST',body:JSON.stringify({locationId:location,openingCash:Number(openingCash||0)})});setOpeningCash('');notify('Cashier session opened.');await refreshSession();}catch(e){notify(e.message,true);}}
+  async function closeSession(e){e.preventDefault();try{await api(`/cashier-sessions/${session.id}/close`,{method:'POST',body:JSON.stringify({actualClosingCash:Number(actualCash)})});setActualCash('');notify('Session closed. Any cash variance is awaiting supervisor approval.');await refreshSession();}catch(e){notify(e.message,true);}}
+  async function recordMovement(e){e.preventDefault();try{await api(`/cashier-sessions/${session.id}/movements`,{method:'POST',body:JSON.stringify({...movement,amount:Number(movement.amount)})});setMovement({type:'out',amount:'',reason:''});notify('Cash movement recorded.');await refreshSession();}catch(e){notify(e.message,true);}}
+  async function approveSession(id){try{await api(`/cashier-sessions/${id}/approve`,{method:'PATCH'});notify('Cash variance approved.');await refreshSession();}catch(e){notify(e.message,true);}}
+  async function approveMovement(sessionId,id){try{await api(`/cashier-sessions/${sessionId}/movements/${id}/approve`,{method:'PATCH'});notify('Cash movement approved.');await refreshSession();}catch(e){notify(e.message,true);}}
+  async function collectCredit(e){e.preventDefault();if(!creditSale)return;try{await api(`/sales/${creditSale.id}/payments`,{method:'POST',body:JSON.stringify({method:collection.method,amount:Number(collection.amount)})});setCreditSale(null);notify('Outstanding balance collected.');await refreshSession();}catch(e){notify(e.message,true);}}
+  async function complete(){
+    if(!session)return notify('Open a cashier session before completing a sale.',true);
+    if(!cart.length||!location)return notify('Add items and select a location.',true);
+    const received=method.toLowerCase()==='credit'?0:Number(paid||total);
+    if(received<0||received>total)return notify('Amount received must be between zero and the sale total.',true);
+    if(received<total&&!creditRemainder&&method.toLowerCase()!=='credit')return notify('Enable an authorized credit balance or record the full sale amount.',true);
+    const payments=method.toLowerCase()==='credit'?[{method,amount:total}]:received>0?[{method,amount:received}]:[];
+    if(method.toLowerCase()!=='credit'&&creditRemainder&&received<total)payments.push({method:'Credit',amount:total-received});
+    try{
+      const data=await api('/sales',{method:'POST',body:JSON.stringify({locationId:location,customerId:customer||null,saleType,items:cart.map(i=>({productId:i.productId,cartonId:i.cartonId,quantity:Number(i.quantity)})),payments,discount:Number(discount||0)})});
+      setReceipt({...data,companyProfile:company});setCart([]);setPaid('');setDiscount('0');setCreditRemainder(false);notify(`Sale completed — ${data.receipt_number}`);await refreshSession();
+    }catch(e){notify(e.message,true);}
+  }
+  async function printReceipt(record){
+    try{await api(`/receipts/${encodeURIComponent(record.id)}/print`,{method:'POST'});window.print();}
+    catch(e){notify(e.message,true);}
+  }
+  const pendingSessions=sessions.filter(s=>s.status==='Pending approval'&&s.closedBy!==user.id);
+  return <div className="pos-layout">
+    <section className="pos-products">
+      <PageHeader title="Point of sale" subtitle="Create a retail or wholesale transaction."/>
+      {session?<section className="session-card"><div><strong>Cashier session open</strong><span>{session.cashier_name} · {locations.find(l=>l.id===session.locationId)?.name||'Location'} · opened {new Date(session.openedAt).toLocaleString()}</span></div><div className="session-totals"><span>Opening cash <b>KSh {Number(session.openingCash).toLocaleString()}</b></span><span>Cash sales <b>KSh {Number(session.cashSales).toLocaleString()}</b></span><span>M-Pesa <b>KSh {Number(session.mpesaSales).toLocaleString()}</b></span><span>Other collections <b>KSh {Object.values(session.otherCollections||{}).reduce((a,v)=>a+Number(v),0).toLocaleString()}</b></span><span>Refunds <b>KSh {Number(session.refunds).toLocaleString()}</b></span><span>Expected closing cash <b>KSh {Number(session.expectedClosingCash).toLocaleString()}</b></span></div></section>:<form className="session-card session-form" onSubmit={openSession}><strong>Open your cashier session to begin selling</strong><label>Sales location<select required value={location} onChange={e=>setLocation(e.target.value)}>{locations.map(l=><option key={l.id} value={l.id}>{l.name}</option>)}</select></label><label>Opening cash balance<input type="number" min="0" step="0.01" value={openingCash} onChange={e=>setOpeningCash(e.target.value)} required/></label><button className="primary">Open session</button></form>}
+      {message&&<div className={isError?'alert':'success-message'}>{message}</div>}
+      {supervisor&&pendingSessions.map(s=><div className="alert" key={s.id}>{s.cashier_name} · variance KSh {Number(s.cashVariance).toLocaleString()} · <button className="secondary" onClick={()=>approveSession(s.id)}>Approve variance</button></div>)}
+      <div className="pos-controls"><select disabled={!session} value={location} onChange={e=>setLocation(e.target.value)}>{locations.map(l=><option key={l.id} value={l.id}>{l.name}</option>)}</select><select disabled={!session} value={saleType} onChange={e=>{const type=e.target.value;setSaleType(type);setCart(items=>items.map(i=>{const product=products.find(p=>p.id===i.productId);return product?{...i,unitPrice:Number(type==='RETAIL'?product.retail_price:product.wholesale_price)}:i}))}}><option value="RETAIL">Retail</option><option value="WHOLESALE">Wholesale</option></select></div>
+      <h3>Packs</h3><div className="product-grid">{products.map(p=><button disabled={!session} key={p.id} onClick={()=>addProduct(p)}><span className="product-icon">D</span><strong>{p.name}</strong><small>KSh {Number(saleType==='RETAIL'?p.retail_price:p.wholesale_price).toLocaleString()}</small></button>)}</div>
+      <h3>Cartons</h3><div className="product-grid">{cartons.map(c=><button disabled={!session} key={c.id} onClick={()=>addCarton(c)}><span className="product-icon carton">24</span><strong>{c.name}</strong><small>KSh {Number(c.price).toLocaleString()}</small></button>)}</div>
+      {session&&<section className="card session-actions"><h3>Cash controls</h3><form className="cash-movement-form" onSubmit={recordMovement}><select value={movement.type} onChange={e=>setMovement({...movement,type:e.target.value})}><option value="out">Cash withdrawal</option><option value="in">Cash received</option></select><input aria-label="Cash movement amount" type="number" min="0.01" step="0.01" placeholder="Amount" required value={movement.amount} onChange={e=>setMovement({...movement,amount:e.target.value})}/><input aria-label="Cash movement reason" placeholder="Reason" required value={movement.reason} onChange={e=>setMovement({...movement,reason:e.target.value})}/><button className="secondary">Record movement</button></form>
+        {session.movements?.map(m=><div className="movement-row" key={m.id}><span>{m.type==='out'?'Withdrawal':'Cash in'} · {m.reason} · KSh {Number(m.amount).toLocaleString()} <small>{m.status}</small></span>{supervisor&&m.status==='Pending approval'&&<button className="secondary" onClick={()=>approveMovement(session.id,m.id)}>Approve</button>}</div>)}
+        <form className="cash-movement-form" onSubmit={closeSession}><input aria-label="Actual closing cash" type="number" min="0" step="0.01" placeholder="Actual closing cash" required value={actualCash} onChange={e=>setActualCash(e.target.value)}/><button className="secondary">Close session</button></form>
+      </section>}
+      {sessions.length>0&&<section className="table-card session-history"><h3>Cashier session history</h3><table><thead><tr><th>Cashier</th><th>Opened</th><th>Expected cash</th><th>Actual cash</th><th>Variance</th><th>Closed by</th><th>Status</th></tr></thead><tbody>{sessions.slice().reverse().map(s=><tr key={s.id}><td>{s.cashier_name}</td><td>{new Date(s.openedAt).toLocaleString()}</td><td>KSh {Number(s.expectedClosingCash).toLocaleString()}</td><td>{s.actualClosingCash===null?'—':`KSh ${Number(s.actualClosingCash).toLocaleString()}`}</td><td>{s.cashVariance===null?'—':`KSh ${Number(s.cashVariance).toLocaleString()}`}</td><td>{s.closing_employee_name||'—'}</td><td>{s.status}</td></tr>)}</tbody></table></section>}
+      {supervisor&&sessions.filter(s=>s.id!==session?.id).flatMap(s=>(s.movements||[]).filter(m=>m.status==='Pending approval').map(m=>({session:s,movement:m}))).map(({session:s,movement:m})=><div className="alert" key={m.id}>Cash movement for {s.cashier_name}: KSh {Number(m.amount).toLocaleString()} · {m.reason} <button className="secondary" onClick={()=>approveMovement(s.id,m.id)}>Approve</button></div>)}
+      {session&&creditSales.length>0&&<section className="table-card session-history"><h3>Outstanding customer credit</h3><table><thead><tr><th>Receipt</th><th>Customer</th><th>Balance</th><th></th></tr></thead><tbody>{creditSales.filter(s=>s.locationId===session.locationId).map(s=><tr key={s.id}><td>{s.receipt_number}</td><td>{s.customer_name||'Customer'}</td><td>KSh {Number(s.balanceDue).toLocaleString()}</td><td><button className="secondary" onClick={()=>{setCreditSale(s);setCollection({method:methods.find(m=>m.name.toLowerCase()!=='credit')?.name||'Cash',amount:String(s.balanceDue)})}}>Collect balance</button></td></tr>)}</tbody></table></section>}
+    </section>
+    <aside className="cart-panel"><h2>Current sale</h2><select disabled={!session} value={customer} onChange={e=>setCustomer(e.target.value)}><option value="">Walk-in customer</option>{customers.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select>
+      <div className="cart-items">{cart.map(i=><div key={i.key}><div><strong>{i.name}</strong><small>{i.size?`${i.size} · `:''}{i.unit}</small></div><input aria-label={`Quantity for ${i.name}`} type="number" min="1" value={i.quantity} onChange={e=>setCart(x=>x.map(v=>v.key===i.key?{...v,quantity:Number(e.target.value)}:v))}/><strong>KSh {(i.quantity*i.unitPrice).toLocaleString()}</strong><button aria-label={`Remove ${i.name}`} onClick={()=>setCart(x=>x.filter(v=>v.key!==i.key))}>×</button></div>)}</div>
+      {!cart.length&&<div className="cart-empty">Select products to begin</div>}
+      <div className="cart-summary"><div><span>Subtotal</span><strong>KSh {subtotal.toLocaleString()}</strong></div><label>Discount<input type="number" min="0" max={subtotal} step="0.01" disabled={!session} value={discount} onChange={e=>setDiscount(e.target.value)}/></label><label>Payment method<select disabled={!session} value={method} onChange={e=>setMethod(e.target.value)}>{methods.map(m=><option key={m.id} value={m.name}>{m.name}</option>)}</select></label><label>{method.toLowerCase()==='credit'?'Credit amount':'Amount received'}<input type="number" min="0" step="0.01" disabled={method.toLowerCase()==='credit'} value={paid} onChange={e=>setPaid(e.target.value)} placeholder={String(total)}/></label>{method.toLowerCase()!=='credit'&&Number(paid||total)<total&&<label className="credit-option"><input type="checkbox" checked={creditRemainder} onChange={e=>setCreditRemainder(e.target.checked)}/> Record remaining KSh {(total-Number(paid||0)).toLocaleString()} as authorized customer credit</label>}<div className="total"><span>Total</span><strong>KSh {total.toLocaleString()}</strong></div><small>Payment verification: manually recorded unless verified by an integration.</small><button className="primary full" disabled={!session||!cart.length} onClick={complete}>Complete sale</button></div>
+    </aside>
+    {receipt&&<Modal title={`Receipt ${receipt.receipt_number}`} onClose={()=>setReceipt(null)}><ReceiptSlip receipt={receipt} paperWidth={paperWidth} onPaperWidthChange={setPaperWidth} onPrint={()=>printReceipt(receipt)}/></Modal>}
+    {creditSale&&<Modal title={`Collect credit balance · ${creditSale.receipt_number}`} onClose={()=>setCreditSale(null)}><form className="form-grid" onSubmit={collectCredit}><label>Payment method<select value={collection.method} onChange={e=>setCollection({...collection,method:e.target.value})}>{methods.filter(m=>m.name.toLowerCase()!=='credit').map(m=><option key={m.id}>{m.name}</option>)}</select></label><label>Amount<input required type="number" min="0.01" max={Number(creditSale.balanceDue)} step="0.01" value={collection.amount} onChange={e=>setCollection({...collection,amount:e.target.value})}/></label><p className="span">Collection is manually recorded and added to the active cashier session.</p><div className="form-actions span"><button type="button" className="secondary" onClick={()=>setCreditSale(null)}>Cancel</button><button className="primary">Record collection</button></div></form></Modal>}
+  </div>;
+}
+
+function Transfers(){
+  const [rows,setRows]=useState([]);const [locations,setLocations]=useState([]);const [products,setProducts]=useState([]);const [show,setShow]=useState(false);const [form,setForm]=useState({from:'',to:'',product:'',quantity:''});
+  function load(){Promise.all([api('/transfers'),api('/locations'),api('/products')]).then(([t,l,p])=>{setRows(t);setLocations(l);setProducts(p);})}
+  useEffect(load,[]);
+  async function submit(e){e.preventDefault();await api('/transfers',{method:'POST',body:JSON.stringify({fromLocationId:form.from,toLocationId:form.to,items:[{productId:form.product,quantity:Number(form.quantity)}]})});setShow(false);load();}
+  async function receive(id){await api('/transfers/'+id+'/receive',{method:'PATCH'});load();}
+  return <>
+    <PageHeader title="Stock transfers" subtitle="Move inventory between company locations." action={<button className="primary" onClick={()=>setShow(true)}><Plus size={17}/>New transfer</button>}/>
+    <section className="table-card"><table><thead><tr><th>Reference</th><th>From</th><th>To</th><th>Status</th><th>Date</th><th></th></tr></thead><tbody>{rows.map(r=><tr key={r.id}><td><strong>{r.reference}</strong></td><td>{r.from_name}</td><td>{r.to_name}</td><td><span className="badge">{r.status}</span></td><td>{new Date(r.created_at).toLocaleDateString()}</td><td>{r.status!=='Received'&&<button className="secondary" onClick={()=>receive(r.id)}>Receive</button>}</td></tr>)}</tbody></table>{!rows.length&&<EmptyTable/>}</section>
+    {show&&<Modal title="Create stock transfer" onClose={()=>setShow(false)}><form className="form-grid" onSubmit={submit}>
+      <label>Sending location<select required value={form.from} onChange={e=>setForm({...form,from:e.target.value})}><option value="">Select</option>{locations.map(l=><option key={l.id} value={l.id}>{l.name}</option>)}</select></label>
+      <label>Receiving location<select required value={form.to} onChange={e=>setForm({...form,to:e.target.value})}><option value="">Select</option>{locations.map(l=><option key={l.id} value={l.id}>{l.name}</option>)}</select></label>
+      <label>Product<select required value={form.product} onChange={e=>setForm({...form,product:e.target.value})}><option value="">Select</option>{products.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
+      <label>Quantity<input required type="number" min="1" value={form.quantity} onChange={e=>setForm({...form,quantity:e.target.value})}/></label>
+      <div className="form-actions span"><button type="button" className="secondary" onClick={()=>setShow(false)}>Cancel</button><button className="primary">Create transfer</button></div>
+    </form></Modal>}
+  </>;
+}
+
+function Orders(){
+  const [rows,setRows]=useState([]);const [locations,setLocations]=useState([]);const [customers,setCustomers]=useState([]);const [products,setProducts]=useState([]);const [cartons,setCartons]=useState([]);const [employees,setEmployees]=useState([]);const [methods,setMethods]=useState([]);
+  const [show,setShow]=useState(false);const [payOrder,setPayOrder]=useState(null);const [error,setError]=useState('');
+  const [form,setForm]=useState({customerId:'',locationId:'',source:'WhatsApp',otherSource:'',saleType:'RETAIL',discount:'0',deliveryCharge:'0',deliveryDetails:'',notes:'',assignedEmployeeId:'',reserveStock:false,items:[]});
+  const [selectedItem,setSelectedItem]=useState('');const [payment,setPayment]=useState({method:'Cash',amount:''});
+  async function load(){const [o,l,c,p,ca,u,pm]=await Promise.all([api('/orders'),api('/locations'),api('/customers'),api('/products'),api('/cartons'),api('/users'),api('/payment-methods')]);setRows(o);setLocations(l);setCustomers(c);setProducts(p);setCartons(ca);setEmployees(u);setMethods(pm);if(!form.locationId)setForm(f=>({...f,locationId:l[0]?.id||''}));if(!form.assignedEmployeeId)setForm(f=>({...f,assignedEmployeeId:JSON.parse(localStorage.getItem('dreams_user')||'{}').id||''}));if(pm.length&&!pm.some(m=>m.name===payment.method))setPayment(v=>({...v,method:pm[0].name}));}
+  useEffect(()=>{load().catch(e=>setError(e.message))},[]);
+  function addOrderItem(){if(!selectedItem)return;const [kind,itemId]=selectedItem.split(':');const item=kind==='carton'?cartons.find(c=>c.id===itemId):products.find(p=>p.id===itemId);if(!item)return;setForm(f=>({...f,items:[...f.items,{key:`${itemId}-${Date.now()}`,productId:kind==='product'?itemId:null,cartonId:kind==='carton'?itemId:null,name:item.name,unit:kind==='carton'?'Carton':'Pack',quantity:1,unitPrice:kind==='carton'?Number(item.price):Number(f.saleType==='WHOLESALE'?item.wholesale_price:item.retail_price)}]}));setSelectedItem('');}
+  const subtotal=form.items.reduce((sum,i)=>sum+Number(i.quantity)*Number(i.unitPrice),0);
+  const total=Math.max(0,subtotal-Number(form.discount||0)+Number(form.deliveryCharge||0));
+  async function submit(e){e.preventDefault();setError('');try{const source=form.source==='Other authorized channel'?form.otherSource.trim()||form.source:form.source;await api('/orders',{method:'POST',body:JSON.stringify({...form,source,discount:Number(form.discount),deliveryCharge:Number(form.deliveryCharge),items:form.items.map(({productId,cartonId,quantity})=>({productId,cartonId,quantity:Number(quantity)}))})});setShow(false);setForm(f=>({...f,items:[]}));await load();}catch(e){setError(e.message)}}
+  async function updateStatus(order,status){setError('');try{await api(`/orders/${order.id}/status`,{method:'PATCH',body:JSON.stringify({status})});await load();}catch(e){setError(e.message);await load();}}
+  async function addPayment(e){e.preventDefault();if(!payOrder)return;setError('');try{await api(`/orders/${payOrder.id}/payments`,{method:'POST',body:JSON.stringify({method:payment.method,amount:Number(payment.amount)})});setPayOrder(null);setPayment({method:methods[0]?.name||'Cash',amount:''});await load();}catch(e){setError(e.message)}}
+  async function recordPayment(order){setPayOrder(order);setPayment({method:methods[0]?.name||'Cash',amount:String(Math.max(0,Number(order.total)-Number(order.amount_paid||0)))})}
+  const statusOptions=['New','Pending confirmation','Confirmed','Awaiting payment','Partially paid','Paid','Processing','Ready for collection','Ready for dispatch','Dispatched','Delivered','Completed','Cancelled'];
+  return <>
+    <PageHeader title="Orders" subtitle="Manage customer orders from enquiry through payment and fulfilment." action={<button className="primary" onClick={()=>setShow(true)}><Plus size={17}/>New order</button>}/>
+    {error&&<div className="alert">{error}</div>}
+    <section className="table-card"><table><thead><tr><th>Order / products</th><th>Customer & source</th><th>Fulfilment</th><th>Payment</th><th>Status</th><th>Total</th><th>Actions</th></tr></thead><tbody>{rows.map(r=><tr key={r.id}><td><strong>{r.order_number}</strong><details><summary>{r.items?.length||0} line items</summary>{(r.items||[]).map((i,n)=><div key={n}>{i.name} · {i.unit||'Pack'} × {i.quantity}</div>)}{r.transactionHistory?.map(t=><small key={t.id}>{new Date(t.createdAt).toLocaleString()} · {t.action}</small>)}</details></td><td>{r.customer_name||'Walk-in'}<small>{r.source}</small></td><td>{r.location_name}<small>{r.deliveryDetails||'Collection'}</small><small>Assigned: {r.assigned_employee_name||'—'}</small></td><td>{r.payment_status}<small>Paid KSh {Number(r.amount_paid||0).toLocaleString()}</small></td><td><select aria-label={`Status for ${r.order_number}`} value={r.status} disabled={['Cancelled','Completed'].includes(r.status)} onChange={e=>updateStatus(r,e.target.value)}>{statusOptions.map(s=><option key={s}>{s}</option>)}</select></td><td>KSh {Number(r.total).toLocaleString()}</td><td>{Number(r.total)>Number(r.amount_paid||0)&&r.status!=='Cancelled'&&<button className="secondary" onClick={()=>recordPayment(r)}>Add payment</button>}</td></tr>)}</tbody></table>{!rows.length&&<EmptyTable/>}</section>
+    {show&&<Modal title="Create customer order" onClose={()=>setShow(false)}><form className="form-grid" onSubmit={submit}><label>Customer<select value={form.customerId} onChange={e=>setForm({...form,customerId:e.target.value})}><option value="">Walk-in</option>{customers.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select></label><label>Order source<select value={form.source} onChange={e=>setForm({...form,source:e.target.value})}>{['Physical office sales','Warehouse walk-in sales','WhatsApp','Website','Phone calls','Social media','Wholesale enquiries','Other authorized channel'].map(v=><option key={v}>{v}</option>)}</select></label>{form.source==='Other authorized channel'&&<label>Channel description<input required value={form.otherSource} onChange={e=>setForm({...form,otherSource:e.target.value})}/></label>}<label>Fulfilment location<select required value={form.locationId} onChange={e=>setForm({...form,locationId:e.target.value})}><option value="">Select</option>{locations.map(l=><option key={l.id} value={l.id}>{l.name}</option>)}</select></label><label>Assigned employee<select value={form.assignedEmployeeId} onChange={e=>setForm({...form,assignedEmployeeId:e.target.value})}>{employees.map(u=><option key={u.id} value={u.id}>{u.name}</option>)}</select></label><label>Selling type<select value={form.saleType} onChange={e=>{const type=e.target.value;setForm(f=>({...f,saleType:type,items:f.items.map(i=>{const p=products.find(product=>product.id===i.productId);return p?{...i,unitPrice:Number(type==='WHOLESALE'?p.wholesale_price:p.retail_price)}:i})}))}}><option value="RETAIL">Retail</option><option value="WHOLESALE">Wholesale</option></select></label><div className="order-items span"><label>Add product or selling unit<select value={selectedItem} onChange={e=>setSelectedItem(e.target.value)}><option value="">Select an item</option><optgroup label="Packs">{products.map(p=><option key={p.id} value={`product:${p.id}`}>{p.name}</option>)}</optgroup><optgroup label="Cartons">{cartons.map(c=><option key={c.id} value={`carton:${c.id}`}>{c.name}</option>)}</optgroup></select></label><button type="button" className="secondary" onClick={addOrderItem}>Add item</button>{form.items.map(i=><div className="order-item-row" key={i.key}><span>{i.name} · {i.unit} · KSh {Number(i.unitPrice).toLocaleString()}</span><input aria-label={`Quantity for ${i.name}`} type="number" min="1" value={i.quantity} onChange={e=>setForm(f=>({...f,items:f.items.map(v=>v.key===i.key?{...v,quantity:Number(e.target.value)}:v)}))}/><button type="button" className="secondary" onClick={()=>setForm(f=>({...f,items:f.items.filter(v=>v.key!==i.key)}))}>Remove</button></div>)}</div><label>Discount<input type="number" min="0" step="0.01" value={form.discount} onChange={e=>setForm({...form,discount:e.target.value})}/></label><label>Delivery charges<input type="number" min="0" step="0.01" value={form.deliveryCharge} onChange={e=>setForm({...form,deliveryCharge:e.target.value})}/></label><label className="span">Delivery details<input value={form.deliveryDetails} onChange={e=>setForm({...form,deliveryDetails:e.target.value})} placeholder="Recipient, address and contact"/></label><label className="span">Order notes<textarea value={form.notes} onChange={e=>setForm({...form,notes:e.target.value})}/></label><label className="span"><input type="checkbox" checked={form.reserveStock} onChange={e=>setForm({...form,reserveStock:e.target.checked})}/> Reserve stock when order is confirmed</label><div className="span order-total"><span>Order total (including delivery)</span><strong>KSh {total.toLocaleString()}</strong></div><div className="form-actions span"><button type="button" className="secondary" onClick={()=>setShow(false)}>Cancel</button><button className="primary" disabled={!form.items.length}>Create order</button></div></form></Modal>}
+    {payOrder&&<Modal title={`Record payment · ${payOrder.order_number}`} onClose={()=>setPayOrder(null)}><form className="form-grid" onSubmit={addPayment}><label>Payment method<select value={payment.method} onChange={e=>setPayment({...payment,method:e.target.value})}>{methods.filter(m=>m.name.toLowerCase()!=='credit').map(m=><option key={m.id}>{m.name}</option>)}</select></label><label>Amount<input required type="number" min="0.01" max={Number(payOrder.total)-Number(payOrder.amount_paid||0)} step="0.01" value={payment.amount} onChange={e=>setPayment({...payment,amount:e.target.value})}/></label><p className="span">Payment is recorded manually. It is not marked independently verified without a payment integration.</p><div className="form-actions span"><button type="button" className="secondary" onClick={()=>setPayOrder(null)}>Cancel</button><button className="primary">Record payment</button></div></form></Modal>}
+  </>;
+}
+
+function Customers(){
+  const [rows,setRows]=useState([]);const [show,setShow]=useState(false);const [form,setForm]=useState({name:'',businessName:'',phone:'',email:'',category:'Individual retail customer',creditLimit:''});
+  function load(){api('/customers').then(setRows)}useEffect(load,[]);
+  async function submit(e){e.preventDefault();await api('/customers',{method:'POST',body:JSON.stringify({...form,creditLimit:Number(form.creditLimit||0)})});setShow(false);load()}
+  return <>
+    <PageHeader title="Customers" subtitle="Central customer, credit and purchase records." action={<button className="primary" onClick={()=>setShow(true)}><Plus size={17}/>Add customer</button>}/>
+    <section className="table-card"><table><thead><tr><th>Customer</th><th>Phone</th><th>Category</th><th>Credit limit</th><th>Status</th></tr></thead><tbody>{rows.map(r=><tr key={r.id}><td><strong>{r.name}</strong><small>{r.business_name||r.customer_number}</small></td><td>{r.phone||'—'}</td><td>{r.category}</td><td>KSh {Number(r.credit_limit).toLocaleString()}</td><td><span className="badge success">Active</span></td></tr>)}</tbody></table>{!rows.length&&<EmptyTable/>}</section>
+    {show&&<Modal title="Add customer" onClose={()=>setShow(false)}><form className="form-grid" onSubmit={submit}><label>Name<input required value={form.name} onChange={e=>setForm({...form,name:e.target.value})}/></label><label>Business name<input value={form.businessName} onChange={e=>setForm({...form,businessName:e.target.value})}/></label><label>Phone<input value={form.phone} onChange={e=>setForm({...form,phone:e.target.value})}/></label><label>Email<input type="email" value={form.email} onChange={e=>setForm({...form,email:e.target.value})}/></label><label>Category<select value={form.category} onChange={e=>setForm({...form,category:e.target.value})}>{['Individual retail customer','Wholesale customer','Pharmacy','Supermarket','Retail shop','Distributor','Institution'].map(v=><option key={v}>{v}</option>)}</select></label><label>Credit limit<input type="number" min="0" value={form.creditLimit} onChange={e=>setForm({...form,creditLimit:e.target.value})}/></label><div className="form-actions span"><button type="button" className="secondary" onClick={()=>setShow(false)}>Cancel</button><button className="primary">Save customer</button></div></form></Modal>}
+  </>;
+}
+
+function Finance(){
+  const [rows,setRows]=useState([]);const [show,setShow]=useState(false);const [form,setForm]=useState({category:'Operations',amount:'',description:''});
+  function load(){api('/expenses').then(setRows)}useEffect(load,[]);
+  async function submit(e){e.preventDefault();await api('/expenses',{method:'POST',body:JSON.stringify({...form,amount:Number(form.amount)})});setShow(false);load()}
+  const total=rows.reduce((s,r)=>s+Number(r.amount),0);
+  return <>
+    <PageHeader title="Finance" subtitle="Track expenses, collections and operational costs." action={<button className="primary" onClick={()=>setShow(true)}><Plus size={17}/>Record expense</button>}/>
+    <div className="kpis"><article><span>Recorded expenses</span><strong>KSh {total.toLocaleString()}</strong></article><article><span>Pending approvals</span><strong>{rows.filter(r=>r.status==='Pending').length}</strong></article></div>
+    <section className="table-card"><table><thead><tr><th>Reference</th><th>Category</th><th>Description</th><th>Amount</th><th>Status</th><th>Date</th></tr></thead><tbody>{rows.map(r=><tr key={r.id}><td><strong>{r.reference}</strong></td><td>{r.category}</td><td>{r.description||'—'}</td><td>KSh {Number(r.amount).toLocaleString()}</td><td><span className="badge">{r.status}</span></td><td>{new Date(r.expense_date).toLocaleDateString()}</td></tr>)}</tbody></table>{!rows.length&&<EmptyTable/>}</section>
+    {show&&<Modal title="Record expense" onClose={()=>setShow(false)}><form className="form-grid" onSubmit={submit}><label>Category<select value={form.category} onChange={e=>setForm({...form,category:e.target.value})}>{['Operations','Transport','Utilities','Marketing','Office','Repairs','Other'].map(v=><option key={v}>{v}</option>)}</select></label><label>Amount<input required type="number" min="1" value={form.amount} onChange={e=>setForm({...form,amount:e.target.value})}/></label><label className="span">Description<textarea value={form.description} onChange={e=>setForm({...form,description:e.target.value})}/></label><div className="form-actions span"><button type="button" className="secondary" onClick={()=>setShow(false)}>Cancel</button><button className="primary">Save expense</button></div></form></Modal>}
+  </>;
+}
+
+function Tasks(){
+  const [rows,setRows]=useState([]);const [users,setUsers]=useState([]);const [show,setShow]=useState(false);
+  const [form,setForm]=useState({title:'',description:'',assignedTo:'',priority:'Medium',deadline:'',publishAnnouncement:true,sendEmail:false});
+  const [message,setMessage]=useState('');const [isError,setIsError]=useState(false);
+  function load(){Promise.all([api('/tasks'),api('/users')]).then(([tasks,staff])=>{setRows(tasks);setUsers(staff)}).catch(e=>{setMessage(e.message);setIsError(true)})}
+  useEffect(load,[]);
+  async function submit(e){
+    e.preventDefault();setMessage('');
+    try {
+      const result=await api('/tasks',{method:'POST',body:JSON.stringify(form)});
+      const task=result.task||result;
+      setRows(current=>[...current,{...task,assigned_name:users.find(user=>user.id===task.assignedTo)?.name||''}]);
+      setMessage([`Task "${task.title}" created.`,result.announcement?'Published to Announcements.':'',result.emailSent?'Email sent to the assignee.':''].filter(Boolean).join(' '));
+      setIsError(false);setShow(false);
+      setForm({title:'',description:'',assignedTo:'',priority:'Medium',deadline:'',publishAnnouncement:true,sendEmail:false});
+    } catch(e) {
+      if(e.data?.task){
+        setRows(current=>[...current,{...e.data.task,assigned_name:users.find(user=>user.id===e.data.task.assignedTo)?.name||''}]);
+        setShow(false);
+      }
+      setMessage(e.message);setIsError(true);
+    }
+  }
+  async function retryEmail(task){
+    try{await api(`/tasks/${task.id}/email`,{method:'POST'});setRows(current=>current.map(row=>row.id===task.id?{...row,emailStatus:'Sent'}:row));setMessage(`Task email sent to ${task.assigned_name||'the assignee'}.`);setIsError(false)}
+    catch(e){setMessage(e.message);setIsError(true)}
+  }
+  return <>
+    <PageHeader title="Tasks" subtitle="Assign responsibilities, publish updates, and notify assignees." action={<button className="primary" onClick={()=>setShow(true)}><Plus size={17}/>New task</button>}/>
+    {message&&<div className={isError?'alert':'success-message'} role="status">{message}</div>}
+    <div className="task-board">{['Pending','In progress','Under review','Completed'].map(status=><section key={status} className="task-column"><header><h3>{status}</h3><span>{rows.filter(r=>r.status===status).length}</span></header>{rows.filter(r=>r.status===status).map(r=><article key={r.id}><span className={'priority '+r.priority.toLowerCase()}>{r.priority}</span><h4>{r.title}</h4><p>{r.description||'No description'}</p><small>{r.assigned_name||'Unassigned'} · {r.deadline?new Date(r.deadline).toLocaleString():'No deadline'}</small>{r.emailStatus&&<small>Email: {r.emailStatus}</small>}{r.emailStatus==='Failed'&&<button className="secondary" onClick={()=>retryEmail(r)}>Retry email</button>}</article>)}</section>)}</div>
+    {show&&<Modal title="Create task" onClose={()=>setShow(false)}><form className="form-grid" onSubmit={submit}>
+      <label className="span">Title<input required value={form.title} onChange={e=>setForm({...form,title:e.target.value})}/></label>
+      <label className="span">Description<textarea value={form.description} onChange={e=>setForm({...form,description:e.target.value})}/></label>
+      <label>Assignee<select value={form.assignedTo} onChange={e=>setForm({...form,assignedTo:e.target.value})}><option value="">Unassigned</option>{users.filter(user=>user.active!==false).map(user=><option key={user.id} value={user.id}>{user.name} · {user.personalEmail||user.email}</option>)}</select></label>
+      <label>Priority<select value={form.priority} onChange={e=>setForm({...form,priority:e.target.value})}><option>Low</option><option>Medium</option><option>High</option></select></label>
+      <label>Deadline<input type="datetime-local" value={form.deadline} onChange={e=>setForm({...form,deadline:e.target.value})}/></label>
+      <label className="check-option span"><input type="checkbox" checked={form.publishAnnouncement} onChange={e=>setForm({...form,publishAnnouncement:e.target.checked})}/> Publish task to company-wide Announcements</label>
+      <label className="check-option span"><input type="checkbox" checked={form.sendEmail} onChange={e=>setForm({...form,sendEmail:e.target.checked})}/> Email the assignee's personal email address</label>
+      <small className="span">Email delivery requires SMTP_HOST, SMTP_PORT, SMTP_FROM, and optional SMTP_USER/SMTP_PASS server configuration.</small>
+      <div className="form-actions span"><button type="button" className="secondary" onClick={()=>setShow(false)}>Cancel</button><button className="primary">Create task</button></div>
+    </form></Modal>}
+  </>;
+}
+
+function Calendar(){
+  const [rows,setRows]=useState([]);const [show,setShow]=useState(false);const [editing,setEditing]=useState(null);
+  const [currentMonth,setCurrentMonth]=useState(()=>new Date(new Date().getFullYear(),new Date().getMonth(),1));
+  const [selectedDate,setSelectedDate]=useState(()=>new Date());const [message,setMessage]=useState('');const [error,setError]=useState(false);
+  const emptyForm={title:'',description:'',startAt:'',endAt:'',eventType:'Meeting',location:'',attendees:''};
+  const [form,setForm]=useState(emptyForm);const user=JSON.parse(localStorage.getItem('dreams_user')||'{}');
+  function load(){api('/events').then(setRows).catch(e=>{setMessage(e.message);setError(true)})}useEffect(load,[]);
+  function localInput(date){const adjusted=new Date(date.getTime()-date.getTimezoneOffset()*60000);return adjusted.toISOString().slice(0,16)}
+  function openCreate(date=selectedDate){
+    setSelectedDate(new Date(date));
+    const start=new Date(date);start.setHours(9,0,0,0);const end=new Date(start);end.setHours(10);
+    setEditing(null);setForm({...emptyForm,startAt:localInput(start),endAt:localInput(end)});setShow(true);
+  }
+  function openEdit(event){setEditing(event);setForm({title:event.title,description:event.description||'',startAt:localInput(new Date(event.start_at)),endAt:localInput(new Date(event.end_at||event.start_at)),eventType:event.event_type||'Meeting',location:event.location||'',attendees:event.attendees||''});setShow(true)}
+  async function submit(e){
+    e.preventDefault();setMessage('');
+    try{
+      await api(editing?`/events/${editing.id}`:'/events',{method:editing?'PATCH':'POST',body:JSON.stringify(form)});
+      setShow(false);setEditing(null);setMessage(editing?'Calendar event updated.':'Calendar event scheduled.');setError(false);load();
+    }catch(e){setMessage(e.message);setError(true)}
+  }
+  async function removeEvent(event){
+    if(!confirm(`Cancel "${event.title}"?`))return;
+    try{await api(`/events/${event.id}`,{method:'DELETE'});setMessage('Calendar event cancelled.');setError(false);load()}catch(e){setMessage(e.message);setError(true)}
+  }
+  const monthStart=new Date(currentMonth.getFullYear(),currentMonth.getMonth(),1);
+  const gridStart=new Date(monthStart);gridStart.setDate(1-monthStart.getDay());
+  const days=Array.from({length:42},(_,index)=>{const date=new Date(gridStart);date.setDate(gridStart.getDate()+index);return date});
+  function eventsForDay(day){const start=new Date(day.getFullYear(),day.getMonth(),day.getDate());const end=new Date(start);end.setDate(end.getDate()+1);return rows.filter(event=>new Date(event.start_at)<end&&new Date(event.end_at||event.start_at)>=start)}
+  const selectedEvents=eventsForDay(selectedDate);
+  const isOwner=event=>event.created_by===user.id||['System Administrator','Managing Director','Operations Manager'].includes(user.role);
+  return <>
+    <PageHeader title="Company calendar" subtitle="Plan meetings, deliveries, activities, and the full company schedule." action={<button className="primary" onClick={()=>openCreate()}><Plus size={17}/>Add event</button>}/>
+    {message&&<div className={error?'alert':'success-message'} role="status">{message}</div>}
+    <section className="calendar-shell">
+      <div className="calendar-toolbar"><button className="secondary" onClick={()=>{const today=new Date();setCurrentMonth(new Date(today.getFullYear(),today.getMonth(),1));setSelectedDate(today)}}>Today</button><div className="calendar-month-nav"><button className="secondary" aria-label="Previous month" onClick={()=>setCurrentMonth(new Date(currentMonth.getFullYear(),currentMonth.getMonth()-1,1))}>‹</button><h2>{currentMonth.toLocaleDateString(undefined,{month:'long',year:'numeric'})}</h2><button className="secondary" aria-label="Next month" onClick={()=>setCurrentMonth(new Date(currentMonth.getFullYear(),currentMonth.getMonth()+1,1))}>›</button></div></div>
+      <div className="calendar-grid calendar-weekdays">{['Sun','Mon','Tue','Wed','Thu','Fri','Sat'].map(day=><strong key={day}>{day}</strong>)}</div>
+      <div className="calendar-grid">{days.map(day=>{
+        const dayEvents=eventsForDay(day);const selected=day.toDateString()===selectedDate.toDateString();
+        return <div key={day.toISOString()} className={`calendar-day${day.getMonth()!==currentMonth.getMonth()?' outside':''}${selected?' selected':''}`} onClick={()=>setSelectedDate(day)} onDoubleClick={()=>openCreate(day)}>
+          <button className="calendar-day-number" onClick={()=>setSelectedDate(day)}>{day.getDate()}</button>
+          {dayEvents.slice(0,3).map(event=><div key={event.id} role="button" tabIndex={0} className="calendar-event" onClick={e=>{e.stopPropagation();openEdit(event)}} onKeyDown={e=>{if(e.key==='Enter'){e.stopPropagation();openEdit(event)}}}>{event.title}</div>)}
+          {dayEvents.length>3&&<small>+{dayEvents.length-3} more</small>}
+        </div>;
+      })}</div>
+    </section>
+    <section className="card calendar-agenda"><header><div><h3>{selectedDate.toLocaleDateString(undefined,{weekday:'long',month:'long',day:'numeric',year:'numeric'})}</h3><p>{selectedEvents.length} scheduled event{selectedEvents.length===1?'':'s'}</p></div><button className="secondary" onClick={()=>openCreate(selectedDate)}><Plus size={16}/>Add to this day</button></header>
+      {!selectedEvents.length?<EmptyTable title="Nothing scheduled for this day"/>:<div className="event-list">{selectedEvents.map(event=><article key={event.id}><div className="date-box"><CalendarDays size={20}/></div><div><span className="badge">{event.event_type||'Event'}</span><h3>{event.title}</h3><p>{event.description||'No description'} · {event.location||'No location'}</p><small>{event.attendees?`Attendees: ${event.attendees}`:''}</small></div><div className="calendar-event-actions"><time>{new Date(event.start_at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}–{new Date(event.end_at||event.start_at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}</time>{isOwner(event)&&<><button className="secondary" onClick={()=>openEdit(event)}><Edit3 size={15}/>Edit</button><button className="secondary" onClick={()=>removeEvent(event)}>Cancel</button></>}</div></article>)}</div>}
+    </section>
+    {show&&<Modal title={editing?'Edit calendar event':'Schedule calendar event'} onClose={()=>setShow(false)}><form className="form-grid" onSubmit={submit}>
+      <label className="span">Event or meeting title<input required value={form.title} onChange={e=>setForm({...form,title:e.target.value})}/></label>
+      <label className="span">Agenda and details<textarea rows="4" value={form.description} onChange={e=>setForm({...form,description:e.target.value})}/></label>
+      <label>Type<select value={form.eventType} onChange={e=>setForm({...form,eventType:e.target.value})}>{['Meeting','Delivery','Training','Campaign','Deadline','Appointment','Other'].map(type=><option key={type}>{type}</option>)}</select></label>
+      <label>Location or meeting link<input value={form.location} onChange={e=>setForm({...form,location:e.target.value})}/></label>
+      <label>Starts<input required type="datetime-local" value={form.startAt} onChange={e=>setForm({...form,startAt:e.target.value})}/></label>
+      <label>Ends<input required type="datetime-local" value={form.endAt} onChange={e=>setForm({...form,endAt:e.target.value})}/></label>
+      <label className="span">Attendees<input value={form.attendees} onChange={e=>setForm({...form,attendees:e.target.value})} placeholder="Names or email addresses"/></label>
+      <div className="form-actions span"><button type="button" className="secondary" onClick={()=>setShow(false)}>Close</button><button className="primary">{editing?'Save changes':'Schedule event'}</button></div>
+    </form></Modal>}
+  </>;
+}
+
+function Announcements(){
+  const [rows,setRows]=useState([]);const [show,setShow]=useState(false);const [editing,setEditing]=useState(null);
+  const [form,setForm]=useState({title:'',body:''});const [replyDrafts,setReplyDrafts]=useState({});const [replyParents,setReplyParents]=useState({});
+  const [replyEditing,setReplyEditing]=useState(null);const [replyText,setReplyText]=useState('');
+  const [message,setMessage]=useState('');const [isError,setIsError]=useState(false);
+  const user=JSON.parse(localStorage.getItem('dreams_user')||'{}');
+  function load(){api('/announcements').then(setRows).catch(e=>{setMessage(e.message);setIsError(true)})}useEffect(load,[]);
+  function mayEdit(authorId,createdAt){const time=new Date(createdAt).getTime();return authorId===user.id&&Number.isFinite(time)&&Date.now()-time<=10*60*1000}
+  function beginEdit(announcement){setEditing(announcement);setForm({title:announcement.title,body:announcement.body});setShow(true)}
+  async function submit(e){
+    e.preventDefault();setMessage('');
+    try{await api(editing?`/announcements/${editing.id}`:'/announcements',{method:editing?'PATCH':'POST',body:JSON.stringify(form)});setShow(false);setEditing(null);setForm({title:'',body:''});setMessage(editing?'Announcement updated.':'Announcement published to everyone.');setIsError(false);load()}
+    catch(e){setMessage(e.message);setIsError(true)}
+  }
+  async function submitReply(e,announcement){
+    e.preventDefault();const body=replyDrafts[announcement.id]||'';
+    try{await api(`/announcements/${announcement.id}/replies`,{method:'POST',body:JSON.stringify({body,parentReplyId:replyParents[announcement.id]||null})});setReplyDrafts(current=>({...current,[announcement.id]:''}));setReplyParents(current=>({...current,[announcement.id]:null}));setIsError(false);load()}
+    catch(e){setMessage(e.message);setIsError(true)}
+  }
+  async function saveReply(announcementId,replyId){
+    try{await api(`/announcements/${announcementId}/replies/${replyId}`,{method:'PATCH',body:JSON.stringify({body:replyText})});setReplyEditing(null);setReplyText('');setIsError(false);load()}
+    catch(e){setMessage(e.message);setIsError(true)}
+  }
+  return <>
+    <PageHeader title="Announcements" subtitle="Company-wide notices with permanent, searchable conversation history." action={<button className="primary" onClick={()=>{setEditing(null);setForm({title:'',body:''});setShow(true)}}><Plus size={17}/>Publish</button>}/>
+    {message&&<div className={isError?'alert':'success-message'} role="status">{message}</div>}
+    <div className="announcement-list">{rows.map(announcement=><article key={announcement.id} className="announcement-card">
+      <div className="megaphone"><Megaphone/></div><div className="announcement-content"><div className="announcement-heading"><h3>{announcement.title}</h3>{mayEdit(announcement.published_by,announcement.published_at)&&<button className="secondary" onClick={()=>beginEdit(announcement)}><Edit3 size={15}/>Edit</button>}</div>
+        <p className="announcement-body">{announcement.body}</p><small>Published by {announcement.published_name||'Management'} · {new Date(announcement.published_at).toLocaleString()}{announcement.edited_at?' · Edited':''}{announcement.sourceTaskId?' · Task update':''}</small>
+        <div className="announcement-replies"><h4>Conversation ({(announcement.replies||[]).length})</h4>
+          {(announcement.replies||[]).map(reply=><div key={reply.id} className={`announcement-reply${reply.parentReplyId?' nested':''}`}>
+            <div className="reply-meta"><strong>{reply.authorName||'Employee'}</strong><small>{new Date(reply.createdAt).toLocaleString()}{reply.editedAt?' · Edited':''}</small></div>
+            {replyEditing?.announcementId===announcement.id&&replyEditing.replyId===reply.id?<div className="reply-edit"><textarea rows="2" value={replyText} onChange={e=>setReplyText(e.target.value)}/><button className="primary" onClick={()=>saveReply(announcement.id,reply.id)}>Save</button><button className="secondary" onClick={()=>setReplyEditing(null)}>Cancel</button></div>:<p>{reply.body}</p>}
+            {mayEdit(reply.authorId,reply.createdAt)&&replyEditing?.replyId!==reply.id&&<button className="text-button" onClick={()=>{setReplyEditing({announcementId:announcement.id,replyId:reply.id});setReplyText(reply.body)}}>Edit within 10 minutes</button>}
+            <button className="text-button" onClick={()=>setReplyParents(current=>({...current,[announcement.id]:reply.id}))}>Reply</button>
+            {reply.parentReplyId&&<small>Replying to another comment</small>}
+          </div>)}
+          <form className="reply-form" onSubmit={e=>submitReply(e,announcement)}><input aria-label={`Reply to ${announcement.title}`} value={replyDrafts[announcement.id]||''} onChange={e=>setReplyDrafts(current=>({...current,[announcement.id]:e.target.value}))} placeholder={replyParents[announcement.id]?'Write a response to this comment…':'Write a reply or comment…'} required/><button className="secondary"><Plus size={15}/>Reply</button>{replyParents[announcement.id]&&<button type="button" className="secondary" onClick={()=>setReplyParents(current=>({...current,[announcement.id]:null}))}>Cancel thread reply</button>}</form>
+        </div>
+      </div>
+    </article>)}</div>{!rows.length&&<EmptyTable title="No announcements"/>}
+    {show&&<Modal title={editing?'Edit announcement':'Publish announcement'} onClose={()=>setShow(false)}><form className="form-grid" onSubmit={submit}><label className="span">Title<input required value={form.title} onChange={e=>setForm({...form,title:e.target.value})}/></label><label className="span">Message<textarea required rows="5" value={form.body} onChange={e=>setForm({...form,body:e.target.value})}/></label><div className="form-actions span"><button type="button" className="secondary" onClick={()=>setShow(false)}>Cancel</button><button className="primary">{editing?'Save changes':'Publish to everyone'}</button></div></form></Modal>}
+  </>;
+}
+
+function Employees(){
+  const [rows,setRows]=useState([]);const [locations,setLocations]=useState([]);const [show,setShow]=useState(false);const [editing,setEditing]=useState(null);
+  const [form,setForm]=useState({name:'',email:'',personalEmail:'',password:'',role:'Sales Employee',locationId:'',active:true});
+  const [message,setMessage]=useState('');const [isError,setIsError]=useState(false);
+  const roles=['Managing Director','System Administrator','Operations Manager','Warehouse Manager','Warehouse Employee','Sales Employee','Finance Officer','HR Officer','Marketing Officer','Department Manager'];
+  const currentUser=JSON.parse(localStorage.getItem('dreams_user')||'{}');
+  const canManageUsers=['System Administrator','Managing Director'].includes(currentUser.role);
+  function load(){Promise.all([api('/users'),api('/locations')]).then(([users,allLocations])=>{setRows(users);setLocations(allLocations)}).catch(e=>{setMessage(e.message);setIsError(true)})}useEffect(load,[]);
+  function openEditor(user=null){setEditing(user);setForm(user?{name:user.name,email:user.email,personalEmail:user.personalEmail||user.email,password:'',role:user.role,locationId:user.locationId||'',active:user.active!==false}:{name:'',email:'',personalEmail:'',password:'',role:'Sales Employee',locationId:'',active:true});setShow(true)}
+  async function submit(e){
+    e.preventDefault();setMessage('');
+    const body={...form};if(editing&&!body.password)delete body.password;
+    try{const saved=await api(editing?`/users/${editing.id}`:'/users',{method:editing?'PATCH':'POST',body:JSON.stringify(body)});setRows(current=>editing?current.map(user=>user.id===saved.id?saved:user):[...current,saved]);setShow(false);setMessage(editing?'User account updated.':'User account created.');setIsError(false)}
+    catch(e){setMessage(e.message);setIsError(true)}
+  }
+  return <>
+    <PageHeader title="System users" subtitle="Manage login usernames, personal emails, passwords, roles, and location access." action={canManageUsers&&<button className="primary" onClick={()=>openEditor()}><Plus size={17}/>Add user</button>}/>
+    {message&&<div className={isError?'alert':'success-message'} role="status">{message}</div>}
+    {!canManageUsers&&<p className="system-note">Only a System Administrator or Managing Director can change account credentials or assign roles.</p>}
+    <section className="table-card"><table><thead><tr><th>User</th><th>Username / login</th><th>Personal email</th><th>Role</th><th>Location</th><th>Status</th>{canManageUsers&&<th>Access</th>}</tr></thead><tbody>{rows.map(user=><tr key={user.id}><td><strong>{user.name}</strong></td><td>{user.email}</td><td>{user.personalEmail||user.email}</td><td>{user.role}</td><td>{user.location_name||'Company-wide'}</td><td><span className={'badge '+(user.active?'success':'danger')}>{user.active?'Active':'Inactive'}</span></td>{canManageUsers&&<td><button className="secondary" onClick={()=>openEditor(user)}><Edit3 size={15}/>Edit account</button></td>}</tr>)}</tbody></table>{!rows.length&&<EmptyTable title="No system users"/>}</section>
+    {show&&<Modal title={editing?'Edit system user':'Create system user'} onClose={()=>setShow(false)}><form className="form-grid" onSubmit={submit}>
+      <label>Full name<input required value={form.name} onChange={e=>setForm({...form,name:e.target.value})}/></label>
+      <label>Username / login email<input required type="email" value={form.email} onChange={e=>setForm({...form,email:e.target.value})}/></label>
+      <label>Personal email for task notices<input type="email" value={form.personalEmail} onChange={e=>setForm({...form,personalEmail:e.target.value})}/></label>
+      <label>{editing?'Set a new password (optional)':'Password'}<input type="password" minLength="8" required={!editing} value={form.password} onChange={e=>setForm({...form,password:e.target.value})} placeholder={editing?'Leave blank to keep current password':'At least 8 characters'}/></label>
+      <label>Role<select value={form.role} onChange={e=>setForm({...form,role:e.target.value})}>{roles.map(role=><option key={role}>{role}</option>)}</select></label>
+      <label>Business location<select value={form.locationId} onChange={e=>setForm({...form,locationId:e.target.value})}><option value="">Company-wide</option>{locations.map(location=><option key={location.id} value={location.id}>{location.name}</option>)}</select></label>
+      {editing&&<label className="check-option span"><input type="checkbox" checked={form.active} onChange={e=>setForm({...form,active:e.target.checked})}/> Account is active</label>}
+      <div className="form-actions span"><button type="button" className="secondary" onClick={()=>setShow(false)}>Cancel</button><button className="primary">{editing?'Save user':'Create account'}</button></div>
+    </form></Modal>}
+  </>;
+}
+
+function Documents(){
+  const [rows,setRows]=useState([]);
+  const [error,setError]=useState('');
+  useEffect(()=>{api('/documents').then(setRows).catch(e=>setError(e.message))},[]);
+  async function upload(e){
+    const file=e.target.files[0];if(!file)return;
+    setError('');
+    try{
+      const fd=new FormData();fd.append('file',file);
+      const r=await fetch('/api/documents',{method:'POST',headers:{Authorization:'Bearer '+getToken()},body:fd});
+      const d=await r.json().catch(()=>({}));
+      if(!r.ok)throw new Error(d.error||'Upload failed');
+      setRows(v=>[d,...v]);
+    }catch(e){setError(e.message);} finally{e.target.value='';}
+  }
+  async function download(file){
+    setError('');
+    try{
+      const response=await fetch(`/api/documents/${encodeURIComponent(file.filename)}`,{headers:{Authorization:'Bearer '+getToken()}});
+      if(!response.ok){const data=await response.json().catch(()=>({}));throw new Error(data.error||'Download failed');}
+      const url=URL.createObjectURL(await response.blob());
+      const link=document.createElement('a');link.href=url;link.download=file.originalName;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+    }catch(e){setError(e.message);}
+  }
+  return <><PageHeader title="Documents" subtitle="Central storage for company records." action={<label className="primary upload-btn"><Plus size={17}/>Upload<input type="file" onChange={upload}/></label>}/>
+    {error&&<div className="alert">{error}</div>}
+    <section className="document-grid">{rows.map(r=><article key={r.filename}><div className="doc-icon"><FileText/></div><h3>{r.originalName}</h3><p>{Math.ceil(r.size/1024)} KB</p><button className="secondary" type="button" onClick={()=>download(r)}>Download</button></article>)}</section>{!rows.length&&<EmptyTable title="No uploaded documents"/>}</>;
+}
+
+function Reports(){
+  const [sales,setSales]=useState([]);const [error,setError]=useState('');
+  useEffect(()=>{api('/sales').then(setSales).catch(e=>setError(e.message));},[]);
+  const total=sales.reduce((s,r)=>s+Number(r.total),0);
+  const exported=()=>{
+    const escape=value=>`"${String(value ?? '').replace(/"/g,'""')}"`;
+    const csv=['Receipt,Date,Location,Sales type,Total,Status',...sales.map(s=>[s.receipt_number,s.created_at,s.location_name,s.sale_type,s.total,s.status].map(escape).join(','))].join('\n');
+    const blob=new Blob([csv],{type:'text/csv'});
+    const a=document.createElement('a');
+    a.href=URL.createObjectURL(blob);a.download='dreams-sales-report.csv';a.click();
+    URL.revokeObjectURL(a.href);
+  };
+  if(error)return <div className="alert">{error}</div>;
+  return <><PageHeader title="Reports" subtitle="Generate and export management reports." action={<button className="primary" onClick={exported}>Export CSV</button>}/>
+    <div className="kpis"><article><span>Completed sales</span><strong>{sales.length}</strong></article><article><span>Revenue recorded</span><strong>KSh {total.toLocaleString()}</strong></article></div>
+    <section className="table-card"><table><thead><tr><th>Receipt</th><th>Date</th><th>Location</th><th>Type</th><th>Cashier</th><th>Total</th></tr></thead><tbody>{sales.map(s=><tr key={s.id}><td><strong>{s.receipt_number}</strong></td><td>{new Date(s.created_at).toLocaleString()}</td><td>{s.location_name}</td><td>{s.sale_type}</td><td>{s.cashier_name}</td><td>KSh {Number(s.total).toLocaleString()}</td></tr>)}</tbody></table>{!sales.length&&<EmptyTable/>}</section>
+  </>;
+}
+
+function Receipts(){
+  const [rows,setRows]=useState([]);const [locations,setLocations]=useState([]);const [selected,setSelected]=useState(null);
+  const [locationId,setLocationId]=useState('');const [search,setSearch]=useState('');const [fromDate,setFromDate]=useState('');const [toDate,setToDate]=useState('');
+  const [paperWidth,setPaperWidth]=useState('80');const [error,setError]=useState('');
+  async function load(){
+    try{const [receipts,allLocations]=await Promise.all([api('/receipts'),api('/locations')]);setRows(receipts);setLocations(allLocations);setError('');}
+    catch(e){setError(e.message);}
+  }
+  useEffect(()=>{load()},[]);
+  const query=search.trim().toLowerCase();
+  const endDate=toDate?new Date(`${toDate}T00:00:00`):null;
+  if(endDate)endDate.setDate(endDate.getDate()+1);
+  const filtered=rows.filter(receipt=>{
+    const date=new Date(receipt.created_at);
+    const text=[receipt.receipt_number,receipt.customer_name,receipt.cashier_name,receipt.location_name].join(' ').toLowerCase();
+    return (!query||text.includes(query))
+      &&(!locationId||receipt.locationId===locationId)
+      &&(!fromDate||date>=new Date(`${fromDate}T00:00:00`))
+      &&(!endDate||date<endDate);
+  }).slice().reverse();
+  async function printReceipt(receipt){
+    try{await api(`/receipts/${encodeURIComponent(receipt.id)}/print`,{method:'POST'});window.print();}
+    catch(e){setError(e.message);}
+  }
+  return <>
+    <PageHeader title="Receipts archive" subtitle="Find completed sales and retrieve or reprint their original receipts."/>
+    {error&&!show&&!review&&<div className="alert" role="alert">{error}</div>}
+    <div className="receipt-filters">
+      <label className="receipt-search"><Search size={16}/><input aria-label="Search receipts" placeholder="Receipt number, customer, cashier…" value={search} onChange={e=>setSearch(e.target.value)}/></label>
+      <select aria-label="Filter by location" value={locationId} onChange={e=>setLocationId(e.target.value)}><option value="">All accessible locations</option>{locations.map(location=><option key={location.id} value={location.id}>{location.name}</option>)}</select>
+      <label>From<input type="date" value={fromDate} onChange={e=>setFromDate(e.target.value)}/></label>
+      <label>To<input type="date" value={toDate} onChange={e=>setToDate(e.target.value)}/></label>
+      <button className="secondary" type="button" onClick={load}><RefreshCw size={15}/>Refresh</button>
+    </div>
+    <section className="table-card"><table><thead><tr><th>Receipt</th><th>Date and time</th><th>Customer</th><th>Location</th><th>Cashier</th><th>Total</th><th></th></tr></thead><tbody>
+      {filtered.map(receipt=><tr key={receipt.id}><td><strong>{receipt.receipt_number}</strong><small>{receipt.saleType||receipt.sale_type}</small></td><td><time dateTime={receipt.created_at}>{new Date(receipt.created_at).toLocaleString()}</time></td><td>{receipt.customer_name||receipt.customerName||'Walk-in customer'}</td><td>{receipt.location_name||receipt.locationName}</td><td>{receipt.cashier_name||receipt.cashierName}</td><td>KSh {Number(receipt.total).toLocaleString()}</td><td><button className="secondary" type="button" onClick={()=>setSelected(receipt)}>View / reprint</button></td></tr>)}
+    </tbody></table>{!filtered.length&&<EmptyTable title={rows.length?'No receipts match these filters':'No saved receipts yet'}/>}</section>
+    {selected&&<Modal title={`Receipt ${selected.receipt_number}`} onClose={()=>setSelected(null)}><ReceiptSlip receipt={selected} paperWidth={paperWidth} onPaperWidthChange={setPaperWidth} onPrint={()=>printReceipt(selected)}/></Modal>}
+  </>;
+}
+
+function AuditControls(){
+  const [rows,setRows]=useState([]);const [search,setSearch]=useState('');const [error,setError]=useState('');
+  async function load(){try{setRows(await api('/audit'));setError('')}catch(e){setError(e.message)}}
+  useEffect(()=>{load()},[]);
+  const query=search.trim().toLowerCase();
+  const filtered=rows.filter(entry=>`${entry.type} ${entry.reference||''} ${entry.userName||entry.userId||''} ${JSON.stringify(entry.details||{})}`.toLowerCase().includes(query));
+  function displayType(entry){return entry.type==='API_ACTIVITY'?`${entry.details?.method||''} ${entry.details?.path||''}`:String(entry.type||'Activity').replace(/_/g,' ')}
+  return <>
+    <PageHeader title="Audit controls" subtitle="Timestamped history of sign-ins, data access, changes, and receipt print requests." action={<button className="secondary" type="button" onClick={load}><RefreshCw size={15}/>Refresh activity</button>}/>
+    {error&&<div className="alert" role="alert">{error}</div>}
+    <label className="audit-search"><Search size={16}/><input aria-label="Search audit activity" placeholder="Search user, activity, reference, or details…" value={search} onChange={e=>setSearch(e.target.value)}/></label>
+    <section className="table-card audit-table"><table><thead><tr><th>Exact date and time</th><th>User</th><th>Activity</th><th>Reference</th><th>Location</th><th>Result / details</th></tr></thead><tbody>
+      {filtered.map(entry=><tr key={entry.id}><td><time dateTime={entry.createdAt}>{new Date(entry.createdAt).toLocaleString(undefined,{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false})}</time><small>{entry.createdAt}</small></td><td>{entry.userName||entry.userId||'System'}</td><td>{displayType(entry)}</td><td>{entry.reference||'—'}</td><td>{entry.location||'Company-wide'}</td><td>{entry.details?.statusCode?`HTTP ${entry.details.statusCode}`:JSON.stringify(entry.details||{})}</td></tr>)}
+    </tbody></table>{!filtered.length&&<EmptyTable title={rows.length?'No activity matches your search':'No audit activity recorded yet'}/>}</section>
+  </>;
+}
+
+function StockAdjustments(){
+  const [rows,setRows]=useState([]);const [locations,setLocations]=useState([]);const [products,setProducts]=useState([]);
+  const [show,setShow]=useState(false);const [form,setForm]=useState({locationId:'',reason:'',items:[]});
+  function load(){Promise.all([api('/stock-adjustments'),api('/locations'),api('/products')]).then(([a,l,p])=>{setRows(a);setLocations(l);setProducts(p);})}
+  useEffect(load,[]);
+  function addItem(){setForm({...form,items:[...form.items,{productId:'',newQuantity:'',notes:''}]})}
+  function removeItem(i){setForm({...form,items:form.items.filter((_,idx)=>idx!==i)})}
+  async function submit(e){e.preventDefault();await api('/stock-adjustments',{method:'POST',body:JSON.stringify(form)});setShow(false);setForm({locationId:'',reason:'',items:[]});load();}
+  async function approve(id){await api(`/stock-adjustments/${id}/approve`,{method:'PATCH'});load();}
+  return <>
+    <PageHeader title="Stock adjustments" subtitle="Correct inventory discrepancies." action={<button className="primary" onClick={()=>setShow(true)}><Plus size={17}/>New adjustment</button>}/>
+    <section className="table-card"><table><thead><tr><th>Reference</th><th>Location</th><th>Reason</th><th>Status</th><th>Created</th><th>Actions</th></tr></thead><tbody>{rows.map(r=><tr key={r.id}><td><strong>{r.reference}</strong></td><td>{r.location_name}</td><td>{r.reason}</td><td><span className={'badge '+(r.status==='Approved'?'success':r.status==='Pending'?'warning':'danger')}>{r.status}</span></td><td>{new Date(r.created_at).toLocaleDateString()}</td><td>{r.status==='Pending'&&<button className="secondary" onClick={()=>approve(r.id)}>Approve</button>}</td></tr>)}</tbody></table></section>
+    {show&&<Modal title="Create stock adjustment" onClose={()=>setShow(false)}><form className="form-grid" onSubmit={submit}>
+      <label>Location<select value={form.locationId} onChange={e=>setForm({...form,locationId:e.target.value})} required><option value="">Select location</option>{locations.map(l=><option key={l.id} value={l.id}>{l.name}</option>)}</select></label>
+      <label>Reason<input required value={form.reason} onChange={e=>setForm({...form,reason:e.target.value})}/></label>
+      <h4>Items</h4>{form.items.map((item,i)=><div key={i} className="item-row"><select value={item.productId} onChange={e=>setForm({...form,items:form.items.map((x,idx)=>idx===i?{...x,productId:e.target.value}:x)})}><option value="">Select product</option>{products.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select><input type="number" min="0" value={item.newQuantity} onChange={e=>setForm({...form,items:form.items.map((x,idx)=>idx===i?{...x,newQuantity:Number(e.target.value)}:x)})} placeholder="New qty"/><input type="text" value={item.notes} onChange={e=>setForm({...form,items:form.items.map((x,idx)=>idx===i?{...x,notes:e.target.value}:x)})} placeholder="Notes"/><button type="button" onClick={()=>removeItem(i)}>Remove</button></div>)}{form.items.length===0&&<em>Add at least one item</em>}
+      <button type="button" className="secondary" onClick={addItem}>+ Add item</button>
+      <div className="form-actions span"><button type="button" className="secondary" onClick={()=>setShow(false)}>Cancel</button><button className="primary">Create adjustment</button></div>
+    </form></Modal>}
+  </>;
+}
+function Stocktaking(){
+  const [rows,setRows]=useState([]);const [locations,setLocations]=useState([]);const [items,setItems]=useState([]);
+  const [activeId,setActiveId]=useState(null);const [show,setShow]=useState(false);const [form,setForm]=useState({locationId:''});
+  function load(){Promise.all([api('/stocktaking'),api('/locations')]).then(([s,l])=>{setRows(s);setLocations(l);})}
+  useEffect(load,[]);
+  async function start(e){e.preventDefault();const r=await api('/stocktaking',{method:'POST',body:JSON.stringify(form)});setActiveId(r.id);setShow(false);setForm({locationId:''});loadItems(r.id);load();}
+  async function loadItems(id){const it=await api(`/stocktaking/${id}/items`);setItems(it);setActiveId(id);}
+  async function updateItem(id,qty){await api(`/stocktaking/${activeId}/items`,{method:'PATCH',body:JSON.stringify({items:[{id,countedQuantity:qty}]})});loadItems(activeId);}
+  async function verify(id=activeId){if(!id)return;await api(`/stocktaking/${id}/verify`,{method:'PATCH'});setActiveId(null);setItems([]);load();}
+  return <>
+    <PageHeader title="Stocktaking" subtitle="Physical stock counts and variance reconciliation." action={<button className="primary" onClick={()=>setShow(true)}><Plus size={17}/>New count</button>}/>
+    {activeId&&<><h3>Count items</h3><section className="table-card"><table><thead><tr><th>Product</th><th>Recorded</th><th>Counted</th><th>Variance</th><th>Action</th></tr></thead><tbody>{items.map(i=><tr key={i.id}><td>{i.name}</td><td>{i.recorded_quantity}</td><td><input type="number" min="0" value={i.counted_quantity} onChange={e=>updateItem(i.id,Number(e.target.value))}/></td><td><strong>{i.variance}</strong></td><td><button className="secondary" onClick={()=>updateItem(i.id,i.counted_quantity)}>Save</button></td></tr>)}</tbody></table></section>{activeId&&<button className="primary" onClick={verify}>Verify stocktaking</button>}</>}
+    {show&&<Modal title="Start stocktaking" onClose={()=>setShow(false)}><form className="form-grid" onSubmit={start}>
+      <label>Location<select value={form.locationId} onChange={e=>setForm({...form,locationId:e.target.value})} required><option value="">Select location</option>{locations.map(l=><option key={l.id} value={l.id}>{l.name}</option>)}</select></label>
+      <div className="form-actions span"><button type="button" className="secondary" onClick={()=>setShow(false)}>Cancel</button><button className="primary">Start count</button></div>
+    </form></Modal>}
+  </>;
+}
+function Returns(){
+  const [rows,setRows]=useState([]);const [customers,setCustomers]=useState([]);const [products,setProducts]=useState([]);const [locations,setLocations]=useState([]);
+  const [show,setShow]=useState(false);const [form,setForm]=useState({customerId:'',locationId:'',returnReason:'',items:[]});
+  function load(){Promise.all([api('/returns'),api('/customers'),api('/products'),api('/locations')]).then(([r,c,p,l])=>{setRows(r);setCustomers(c);setProducts(p);setLocations(l);})}
+  useEffect(load,[]);
+  async function submit(e){e.preventDefault();await api('/returns',{method:'POST',body:JSON.stringify(form)});setShow(false);setForm({customerId:'',locationId:'',returnReason:'',items:[]});load();}
+  async function inspect(id,status){await api(`/returns/${id}/inspect`,{method:'PATCH',body:JSON.stringify({inspectionStatus:status})});load();}
+  return <>
+    <PageHeader title="Returns & refunds" subtitle="Customer returns, inspection and refund management." action={<button className="primary" onClick={()=>setShow(true)}><Plus size={17}/>New return</button>}/>
+    <section className="table-card"><table><thead><tr><th>Return #</th><th>Customer</th><th>Reason</th><th>Inspection</th><th>Refund</th><th>Status</th><th>Actions</th></tr></thead><tbody>{rows.map(r=><tr key={r.id}><td><strong>{r.return_number}</strong></td><td>{r.customer_name}</td><td>{r.return_reason}</td><td><span className={'badge '+(r.inspection_status==='Approved for resale'?'success':r.inspection_status==='Awaiting inspection'?'warning':'danger')}>{r.inspection_status}</span></td><td>KSh {Number(r.refund_amount).toLocaleString()}</td><td><span className={'badge '+(r.refund_status==='Refunded'?'success':'warning')}>{r.refund_status}</span></td><td>{r.inspection_status==='Awaiting inspection'&&<><button className="secondary" onClick={()=>inspect(r.id,'Approved for resale')}>Approve</button><button className="secondary" onClick={()=>inspect(r.id,'Quarantined')}>Quarantine</button></>}</td></tr>)}</tbody></table></section>
+    {show&&<Modal title="Create return" onClose={()=>setShow(false)}><form className="form-grid" onSubmit={submit}>
+      <label>Customer<select value={form.customerId} onChange={e=>setForm({...form,customerId:e.target.value})} required><option value="">Select customer</option>{customers.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select></label>
+      <label>Location<select value={form.locationId} onChange={e=>setForm({...form,locationId:e.target.value})} required><option value="">Select location</option>{locations.map(l=><option key={l.id} value={l.id}>{l.name}</option>)}</select></label>
+      <label>Return reason<input required value={form.returnReason} onChange={e=>setForm({...form,returnReason:e.target.value})}/></label>
+      <h4>Items</h4>
+      {form.items.map((item,i)=><div key={i} className="item-row"><select value={item.productId} onChange={e=>setForm({...form,items:form.items.map((x,idx)=>idx===i?{...x,productId:e.target.value}:x)})}><option value="">Select product</option>{products.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select><input type="number" min="1" value={item.quantity} onChange={e=>setForm({...form,items:form.items.map((x,idx)=>idx===i?{...x,quantity:Number(e.target.value)}:x)})} placeholder="Qty"/><input type="number" min="0" step="0.01" value={item.unitPrice} onChange={e=>setForm({...form,items:form.items.map((x,idx)=>idx===i?{...x,unitPrice:Number(e.target.value)}:x)})} placeholder="Unit price"/><select value={item.condition} onChange={e=>setForm({...form,items:form.items.map((x,idx)=>idx===i?{...x,condition:e.target.value}:x)})}><option value="Awaiting inspection">Awaiting inspection</option><option value="Approved for resale">Approved for resale</option><option value="Quarantined">Quarantined</option><option value="Damaged">Damaged</option><option value="Written off">Written off</option></select><button type="button" onClick={()=>{setForm({...form,items:form.items.filter((_,idx)=>idx!==i)})}}>Remove</button></div>)}
+      <button type="button" className="secondary" onClick={()=>setForm({...form,items:[...form.items,{productId:'',quantity:'',unitPrice:'',condition:'Awaiting inspection'}]})}>+ Add item</button>
+      <div className="form-actions span"><button type="button" className="secondary" onClick={()=>setShow(false)}>Cancel</button><button className="primary">Create return</button></div>
+    </form></Modal>}
+  </>;
+}
+
+
+function Refunds(){
+  const [rows,setRows]=useState([]);const [returns,setReturns]=useState([]);
+  function load(){Promise.all([api('/refunds'),api('/returns')]).then(([rf,rt])=>{setRows(rf);setReturns(rt);})}
+  useEffect(load,[]);
+  const [show,setShow]=useState(false);const [form,setForm]=useState({returnId:'',amount:'',method:'Cash',referenceNumber:''});
+  async function submit(e){e.preventDefault();await api('/refunds',{method:'POST',body:JSON.stringify(form)});setShow(false);setForm({returnId:'',amount:'',method:'Cash',referenceNumber:''});load();}
+  return <>
+    <PageHeader title="Refunds" subtitle="Process customer refunds." action={<button className="primary" onClick={()=>setShow(true)}><Plus size={17}/>New refund</button>}/>
+    <section className="table-card"><table><thead><tr><th>Return #</th><th>Amount</th><th>Method</th><th>Reference</th><th>Status</th><th>Processed</th></tr></thead><tbody>{rows.map(r=><tr key={r.id}><td><strong>{r.return_number}</strong></td><td>KSh {Number(r.amount).toLocaleString()}</td><td>{r.method}</td><td>{r.reference_number||'-'}</td><td><span className={'badge '+(r.status==='Processed'?'success':'warning')}>{r.status}</span></td><td>{r.processed_at?new Date(r.processed_at).toLocaleString():'-'}</td></tr>)}</tbody></table></section>
+    {show&&<Modal title="Process refund" onClose={()=>setShow(false)}><form className="form-grid" onSubmit={submit}>
+      <label>Return<select value={form.returnId} onChange={e=>setForm({...form,returnId:e.target.value})} required><option value="">Select return</option>{returns.filter(r=>r.refund_status!=='Refunded').map(r=><option key={r.id} value={r.id}>{r.return_number}</option>)}</select></label>
+      <label>Amount<input type="number" min="0" step="0.01" required value={form.amount} onChange={e=>setForm({...form,amount:e.target.value})}/></label>
+      <label>Method<select value={form.method} onChange={e=>setForm({...form,method:e.target.value})}><option>Cash</option><option>M-Pesa</option><option>Bank transfer</option><option>Card</option></select></label>
+      <label>Reference<input value={form.referenceNumber} onChange={e=>setForm({...form,referenceNumber:e.target.value})} placeholder="Transaction ref"/></label>
+      <div className="form-actions span"><button type="button" className="secondary" onClick={()=>setShow(false)}>Cancel</button><button className="primary">Process refund</button></div>
+    </form></Modal>}
+  </>;
+}
+
+function Attendance(){
+  const [rows,setRows]=useState([]);
+  function load(){api('/attendance').then(setRows)}useEffect(load,[]);
+  return <>
+    <PageHeader title="Attendance" subtitle="Employee check-in and check-out." action={<button className="primary" onClick={()=>api('/attendance/check-in',{method:'POST'}).then(()=>load())}><Plus size={17}/>Check in</button>}/>
+    <section className="table-card"><table><thead><tr><th>Employee</th><th>Date</th><th>Check in</th><th>Check out</th><th>Status</th></tr></thead><tbody>{rows.map(r=><tr key={r.id}><td><strong>{r.employee_name}</strong></td><td>{r.work_date}</td><td>{r.check_in?new Date(r.check_in).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}):'-'}</td><td>{r.check_out?new Date(r.check_out).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}):'-'}</td><td><span className={'badge '+(r.status==='Present'?'success':'warning')}>{r.status}</span></td></tr>)}</tbody></table></section>
+  </>;
+}
+function LeaveLetter({application,documentRef,previewScale=1,exporting=false}){
+  const date = value => value ? new Date(`${value.slice(0,10)}T00:00:00`).toLocaleDateString('en-KE',{day:'numeric',month:'long',year:'numeric'}) : '—';
+  const decisionDate = application.processedAt ? new Date(application.processedAt).toLocaleDateString('en-KE',{day:'numeric',month:'long',year:'numeric'}) : '—';
+  return <article ref={documentRef} className="leave-letter-print" style={{zoom:previewScale,height:exporting?'296mm':undefined}}>
+    <header className="leave-letter-header">
+      <div className="leave-letter-brand"><img src={BRAND_LOGO} alt="Dreams logo"/><div><strong>Dreams</strong><span>Sanitary Panties</span><small>DPP · Dreams Period Panties</small></div></div>
+      <div className="leave-letter-company"><strong>DREAM WORLD RECREATION CITY LIMITED</strong><span>P.O.Box 103949-00101</span><span>NAIROBI</span><span>Tel: +254 722 212 212</span><span>Grain Belt Industrial Park along</span><span>The Ruiru Eastern Bypass</span><span>Email: care@dreamsanitary.com</span></div>
+    </header>
+    <div className="leave-letter-rule"/>
+    <div className="leave-letter-watermark" aria-hidden="true"><img src={BRAND_LOGO} alt=""/><span>DREAMS</span><small>SANITARY PANTIES</small></div>
+    <section className="leave-letter-body">
+      <p className="leave-letter-date">Date: {decisionDate}</p>
+      <p>To: <strong>{application.employee_name||'Employee'}</strong></p>
+      <p>Employee ID: {application.employeeId}</p>
+      <h1>LEAVE {application.status==='Approved'?'APPROVAL':'DECISION'} LETTER</h1>
+      <p className="leave-letter-subtitle">Dreams Period Panties (DPP)</p>
+      <p>Dear {application.employee_name||'Employee'},</p>
+      <p>This letter confirms that your <strong>{application.leave_category||'leave'}</strong> leave request has been <strong>{application.status.toLowerCase()}</strong>.</p>
+      <div className="leave-letter-details">
+        <div><span>Leave period</span><strong>{date(application.start_date)} to {date(application.end_date)}</strong></div>
+        <div><span>Duration</span><strong>{application.days} day{Number(application.days)===1?'':'s'}</strong></div>
+        <div><span>Reason provided</span><strong>{application.reason||'Not specified'}</strong></div>
+        {application.reviewNote&&<div><span>Review note</span><strong>{application.reviewNote}</strong></div>}
+      </div>
+      <p>{application.status==='Approved'?'Please coordinate your handover with your supervisor before your leave begins.':'Please speak with your supervisor or Human Resources if you need clarification about this decision.'}</p>
+      <p>Kind regards,</p>
+      <div className="leave-letter-signature"><strong>{application.processed_by_name||'Authorized Management'}</strong><span>Authorized Management</span><span>Dream World Recreation City Limited</span></div>
+      <small>Processed on {application.processedAt?new Date(application.processedAt).toLocaleString('en-KE'):'—'} · Reference {application.id}</small>
+    </section>
+    <footer className="leave-letter-footer"><span>We give quality and comfort</span></footer>
+  </article>;
+}
+function Leave({permissions=[]}){
+  const canReview=permissions.includes('employees.read')||permissions.includes('settings.manage');
+  const [rows,setRows]=useState([]);
+  const [error,setError]=useState('');const [loading,setLoading]=useState(false);
+  async function load(){try{setRows(await api('/leave'))}catch(e){setError(e.message)}}
+  useEffect(()=>{load()},[]);
+  const [previewScale,setPreviewScale]=useState(1);
+  useEffect(()=>{const resize=()=>setPreviewScale(Math.min(1,Math.max(.35,(window.innerWidth-36)/794)));resize();window.addEventListener('resize',resize);return()=>window.removeEventListener('resize',resize)},[]);
+  const [show,setShow]=useState(false);const [form,setForm]=useState({leaveCategory:'Annual',startDate:'',endDate:'',days:1,reason:''});
+  const [review,setReview]=useState(null);const [reviewNote,setReviewNote]=useState('');const [documentApplication,setDocumentApplication]=useState(null);
+  const [documentBusy,setDocumentBusy]=useState(false);const [isExporting,setIsExporting]=useState(false);const letterRef=useRef(null);
+  async function submit(e){e.preventDefault();setLoading(true);setError('');try{await api('/leave',{method:'POST',body:JSON.stringify(form)});setShow(false);setForm({leaveCategory:'Annual',startDate:'',endDate:'',days:1,reason:''});await load()}catch(e){setError(e.message)}finally{setLoading(false)}}
+  async function processLeave(e){e.preventDefault();setLoading(true);setError('');try{await api(`/leave/${encodeURIComponent(review.id)}/approve`,{method:'PATCH',body:JSON.stringify({status:review.status,reviewNote})});setReview(null);setReviewNote('');await load()}catch(e){setError(e.message)}finally{setLoading(false)}}
+  async function openLetter(application){setError('');setDocumentBusy(true);try{await api(`/leave/${encodeURIComponent(application.id)}/document/view`,{method:'POST'});setDocumentApplication(application)}catch(e){setError(e.message)}finally{setDocumentBusy(false)}}
+  async function printLetter(){if(!documentApplication)return;setError('');setDocumentBusy(true);try{await api(`/leave/${encodeURIComponent(documentApplication.id)}/document/print`,{method:'POST'});window.print()}catch(e){setError(e.message)}finally{setDocumentBusy(false)}}
+  async function downloadLetter(){if(!documentApplication||!letterRef.current)return;setError('');setDocumentBusy(true);try{await api(`/leave/${encodeURIComponent(documentApplication.id)}/document/download`,{method:'POST'});const {default:downloadPdf}=await import('./leaveLetterPdf.js');setIsExporting(true);await new Promise(resolve=>window.requestAnimationFrame(resolve));await downloadPdf(letterRef.current,`leave-letter-${documentApplication.id}.pdf`)}catch(e){setError(e.message||'Unable to download the leave letter')}finally{setIsExporting(false);setDocumentBusy(false)}}
+  return <>
+    <PageHeader title="Leave management" subtitle="Submit leave applications, review decisions, and print formal letters." action={<button className="primary" onClick={()=>setShow(true)}><Plus size={17}/>New application</button>}/>
+    {error&&!show&&!review&&!documentApplication&&<div className="alert" role="alert">{error}</div>}
+    <section className="table-card"><table><thead><tr><th>Employee</th><th>Category</th><th>Start</th><th>End</th><th>Days</th><th>Status</th><th>Processed</th><th>Actions</th></tr></thead><tbody>{rows.map(r=><tr key={r.id}><td><strong>{r.employee_name}</strong></td><td>{r.leave_category}</td><td>{r.start_date}</td><td>{r.end_date}</td><td>{r.days}</td><td><span className={'badge '+(r.status==='Approved'?'success':r.status==='Pending'?'warning':'danger')}>{r.status}</span></td><td>{r.processedAt?`${r.processed_by_name||'Manager'} · ${new Date(r.processedAt).toLocaleString()}`:'—'}</td><td className="leave-actions">{canReview&&r.status==='Pending'&&<><button className="secondary" onClick={()=>{setReview({...r,status:'Approved'});setReviewNote('')}}>Approve</button><button className="secondary" onClick={()=>{setReview({...r,status:'Rejected'});setReviewNote('')}}>Reject</button></>}{['Approved','Rejected'].includes(r.status)&&<button className="secondary" type="button" disabled={documentBusy} onClick={()=>openLetter(r)}>View letter</button>}</td></tr>)}</tbody></table>{!rows.length&&<EmptyTable title="No leave applications"/>}</section>
+    {show&&<Modal title="Leave application" onClose={()=>setShow(false)}><form className="form-grid" onSubmit={submit}>
+      {error&&<div className="alert span" role="alert">{error}</div>}
+      <label>Category<select value={form.leaveCategory} onChange={e=>setForm({...form,leaveCategory:e.target.value})}><option>Annual</option><option>Sick</option><option>Maternity</option><option>Paternity</option><option>Unpaid</option></select></label>
+      <label>Start date<input type="date" required value={form.startDate} onChange={e=>setForm({...form,startDate:e.target.value})}/></label>
+      <label>End date<input type="date" min={form.startDate||undefined} required value={form.endDate} onChange={e=>setForm({...form,endDate:e.target.value})}/></label>
+      <label>Days<input type="number" min="1" step="1" required value={form.days} onChange={e=>setForm({...form,days:Number(e.target.value)})}/></label>
+      <label className="span">Reason<textarea maxLength="1000" value={form.reason} onChange={e=>setForm({...form,reason:e.target.value})}/></label>
+      <div className="form-actions span"><button type="button" className="secondary" onClick={()=>setShow(false)}>Cancel</button><button className="primary" disabled={loading}>{loading?'Submitting…':'Submit'}</button></div>
+    </form></Modal>}
+    {review&&<Modal title={`${review.status} leave request`} onClose={()=>setReview(null)}><form className="form-grid" onSubmit={processLeave}>
+      {error&&<div className="alert span" role="alert">{error}</div>}
+      <p className="span">Decision for {review.employee_name}'s {review.leave_category.toLowerCase()} leave, {review.start_date} to {review.end_date}.</p>
+      <label className="span">Review note (optional)<textarea maxLength="1000" value={reviewNote} onChange={e=>setReviewNote(e.target.value)}/></label>
+      <div className="form-actions span"><button type="button" className="secondary" onClick={()=>setReview(null)}>Cancel</button><button className="primary" disabled={loading}>{loading?'Saving…':`Confirm ${review.status.toLowerCase()}`}</button></div>
+    </form></Modal>}
+    {documentApplication&&<Modal title="Leave decision letter" className="leave-preview-modal" onClose={()=>{setDocumentApplication(null);setError('')}}>
+      {error&&<div className="alert" role="alert">{error}</div>}
+      <div className="leave-preview-actions">
+        <button className="secondary" type="button" disabled={documentBusy} onClick={downloadLetter}>{documentBusy?'Preparing…':'Download PDF'}</button>
+        <button className="primary" type="button" disabled={documentBusy} onClick={printLetter}>{documentBusy?'Preparing…':'Print'}</button>
+      </div>
+      <div className={`leave-letter-preview${isExporting?' exporting':''}`}><LeaveLetter application={documentApplication} documentRef={letterRef} previewScale={isExporting?1:previewScale} exporting={isExporting}/></div>
+    </Modal>}
+  </>;
+}
+function Pricing(){
+  const [products,setProducts]=useState([]);const [customers,setCustomers]=useState([]);const [history,setHistory]=useState([]);const [pricing,setPricing]=useState([]);
+  useEffect(()=>{Promise.all([api('/products'),api('/customers'),api('/price-history'),api('/customer-pricing')]).then(([p,c,h,pr])=>{setProducts(p);setCustomers(c);setHistory(h);setPricing(pr);})},[]);
+  const [show,setShow]=useState(false);const [form,setForm]=useState({customerId:'',productId:'',priceType:'retail',price:'',effectiveFrom:'',effectiveTo:''});
+  async function submit(e){e.preventDefault();await api('/customer-pricing',{method:'POST',body:JSON.stringify(form)});setShow(false);setForm({customerId:'',productId:'',priceType:'retail',price:'',effectiveFrom:'',effectiveTo:''});loadPricing();}
+  function loadPricing(){api('/customer-pricing').then(setPricing)}
+  return <>
+    <PageHeader title="Pricing management" subtitle="Customer-specific pricing and price history." action={<button className="primary" onClick={()=>setShow(true)}><Plus size={17}/>Customer price</button>}/>
+    <section className="kpis"><article><span>Products</span><strong>{products.length}</strong></article><article><span>Price history entries</span><strong>{history.length}</strong></article><article><span>Customer price rules</span><strong>{pricing.length}</strong></article></section>
+    <section className="table-card"><table><thead><tr><th>Customer</th><th>Product</th><th>Price type</th><th>Price</th><th>Effective from</th><th>Effective to</th></tr></thead><tbody>{pricing.map(p=><tr key={p.id}><td>{p.customer_name}</td><td>{p.product_name}</td><td>{p.price_type}</td><td>KSh {Number(p.price).toLocaleString()}</td><td>{p.effective_from}</td><td>{p.effective_to||'-'}</td></tr>)}</tbody></table></section>
+    {show&&<Modal title="Customer-specific price" onClose={()=>setShow(false)}><form className="form-grid" onSubmit={submit}>
+      <label>Customer<select value={form.customerId} onChange={e=>setForm({...form,customerId:e.target.value})} required><option value="">Select customer</option>{customers.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select></label>
+      <label>Product<select value={form.productId} onChange={e=>setForm({...form,productId:e.target.value})} required><option value="">Select product</option>{products.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
+      <label>Price type<select value={form.priceType} onChange={e=>setForm({...form,priceType:e.target.value})}><option>retail</option><option>wholesale</option></select></label>
+      <label>Price<input type="number" min="0" step="0.01" required value={form.price} onChange={e=>setForm({...form,price:e.target.value})}/></label>
+      <label>Effective from<input type="date" value={form.effectiveFrom} onChange={e=>setForm({...form,effectiveFrom:e.target.value})}/></label>
+      <label>Effective to<input type="date" value={form.effectiveTo} onChange={e=>setForm({...form,effectiveTo:e.target.value})}/></label>
+      <div className="form-actions span"><button type="button" className="secondary" onClick={()=>setShow(false)}>Cancel</button><button className="primary">Save price</button></div>
+    </form></Modal>}
+  </>;
+}
+function Projects(){
+  const [rows,setRows]=useState([]);const [users,setUsers]=useState([]);
+  function load(){Promise.all([api('/projects'),api('/users')]).then(([p,u])=>{setRows(p);setUsers(u);})}useEffect(load,[]);
+  const [show,setShow]=useState(false);const [form,setForm]=useState({name:'',description:'',startDate:'',endDate:''});
+  async function submit(e){e.preventDefault();await api('/projects',{method:'POST',body:JSON.stringify(form)});setShow(false);setForm({name:'',description:'',startDate:'',endDate:''});load();}
+  async function assign(pid){const eid=prompt('Employee ID to assign:');if(eid)await api(`/projects/${pid}/assign`,{method:'POST',body:JSON.stringify({employeeId:eid})}).then(load);}
+  return <>
+    <PageHeader title="Projects" subtitle="Company projects and assignments." action={<button className="primary" onClick={()=>setShow(true)}><Plus size={17}/>New project</button>}/>
+    <section className="table-card"><table><thead><tr><th>Project</th><th>Description</th><th>Status</th><th>Start</th><th>End</th><th>Actions</th></tr></thead><tbody>{rows.map(r=><tr key={r.id}><td><strong>{r.name}</strong></td><td>{r.description||'-'}</td><td><span className={'badge '+(r.status==='Active'?'success':'warning')}>{r.status}</span></td><td>{r.start_date||'-'}</td><td>{r.end_date||'-'}</td><td><button className="secondary" onClick={()=>assign(r.id)}>Assign employee</button></td></tr>)}</tbody></table></section>
+    {show&&<Modal title="New project" onClose={()=>setShow(false)}><form className="form-grid" onSubmit={submit}>
+      <label>Project name<input required value={form.name} onChange={e=>setForm({...form,name:e.target.value})}/></label>
+      <label>Description<textarea value={form.description} onChange={e=>setForm({...form,description:e.target.value})}/></label>
+      <label>Start date<input type="date" value={form.startDate} onChange={e=>setForm({...form,startDate:e.target.value})}/></label>
+      <label>End date<input type="date" value={form.endDate} onChange={e=>setForm({...form,endDate:e.target.value})}/></label>
+      <div className="form-actions span"><button type="button" className="secondary" onClick={()=>setShow(false)}>Cancel</button><button className="primary">Create project</button></div>
+    </form></Modal>}
+  </>;
+}
+function RolePermissions(){
+  const [role,setRole]=useState('Sales Employee');const [rows,setRows]=useState([]);const [message,setMessage]=useState('');const [busy,setBusy]=useState('');
+  const roles=['Managing Director','System Administrator','Operations Manager','Warehouse Manager','Warehouse Employee','Sales Employee','Finance Officer','HR Officer','Marketing Officer','Department Manager'];
+  const currentUser=JSON.parse(localStorage.getItem('dreams_user')||'{}');
+  const canChange=['System Administrator','Managing Director'].includes(currentUser.role);
+  function load(){api(`/role-permissions?role=${encodeURIComponent(role)}`).then(setRows).catch(e=>setMessage(e.message))}
+  useEffect(load,[role]);
+  async function toggle(permission,enabled){
+    setBusy(permission);setMessage('');
+    try{const row=await api('/role-permissions',{method:'POST',body:JSON.stringify({role,permission,enabled})});setRows(current=>current.map(item=>item.permission===permission?{...item,enabled:row.enabled,configured:true}:item));}
+    catch(e){setMessage(e.message)}
+    finally{setBusy('')}
+  }
+  const protectedRole=role==='System Administrator';
+  return <>
+    <PageHeader title="Roles and access" subtitle="Choose the system areas each role can open. Changes apply immediately to menus and APIs."/>
+    {message&&<div className="alert" role="status">{message}</div>}
+    <section className="card access-settings"><label>Role<select value={role} onChange={e=>setRole(e.target.value)}>{roles.map(value=><option key={value}>{value}</option>)}</select></label>    {protectedRole&&<p>The System Administrator retains full access so the system can always be administered.</p>}{!canChange&&<p>Only a System Administrator or Managing Director can change role access.</p>}</section>
+    <section className="table-card"><table><thead><tr><th>System area</th><th>Permission code</th><th>Access</th></tr></thead><tbody>{rows.map(row=><tr key={row.permission}><td>{row.permission.split('.')[0].replace(/[-_]/g,' ').replace(/\b\w/g,char=>char.toUpperCase())}</td><td><code>{row.permission}</code></td><td><label className="permission-toggle"><input type="checkbox" checked={row.enabled} disabled={!canChange||protectedRole||busy===row.permission} onChange={e=>toggle(row.permission,e.target.checked)}/>{busy===row.permission?'Saving…':row.enabled?'Allowed':'Blocked'}</label></td></tr>)}</tbody></table></section>
+  </>;
+}
+function SystemSettings(){
+  const [locations,setLocations]=useState([]);const [products,setProducts]=useState([]);const [cartons,setCartons]=useState([]);
+  const [methods,setMethods]=useState([]);const [company,setCompany]=useState({name:'Dreams Sanitary Panties',phone:'',email:'',address:''});const [expiryHours,setExpiryHours]=useState('24');const [newMethod,setNewMethod]=useState('');const [message,setMessage]=useState('');const [isError,setIsError]=useState(false);
+  const [emailSettings,setEmailSettings]=useState({configured:false,sender:''});const [canManage,setCanManage]=useState(false);
+  const [productModal,setProductModal]=useState(false);const [editingProduct,setEditingProduct]=useState(null);const [productForm,setProductForm]=useState({code:'',name:'',size:'',retailPrice:'',wholesalePrice:'',reorderLevel:'0'});
+  const [locationModal,setLocationModal]=useState(false);const [editingLocation,setEditingLocation]=useState(null);const [locationForm,setLocationForm]=useState({code:'',name:''});
+  const [cartonModal,setCartonModal]=useState(false);const [editingCarton,setEditingCarton]=useState(null);const [cartonForm,setCartonForm]=useState({code:'',name:'',price:'',items:[{productId:'',quantity:'1'}]});
+  const navigate=useNavigate();
+  function load(){Promise.all([api('/locations'),api('/products'),api('/cartons'),api('/payment-methods?includeInactive=true'),api('/company-profile'),api('/reservation-policy'),api('/email-settings')]).then(([l,p,c,m,cp,rp,mail])=>{setLocations(l);setProducts(p);setCartons(c);setMethods(m);setCompany(cp);setExpiryHours(rp.expiryHours===null?'':String(rp.expiryHours));setEmailSettings(mail)}).catch(e=>{setIsError(true);setMessage(e.message)})}
+  useEffect(load,[]);
+  useEffect(()=>{api('/me/permissions').then(permissions=>setCanManage(permissions.includes('settings.manage'))).catch(e=>{setIsError(true);setMessage(e.message)})},[]);
+  async function saveCompany(e){e.preventDefault();try{const profile=await api('/company-profile',{method:'PATCH',body:JSON.stringify(company)});setCompany(profile);setIsError(false);setMessage('Company receipt details saved.')}catch(e){setIsError(true);setMessage(e.message)}}
+  async function addMethod(e){e.preventDefault();try{const method=await api('/payment-methods',{method:'POST',body:JSON.stringify({name:newMethod})});setMethods(x=>[...x,method]);setNewMethod('');setIsError(false);setMessage('Payment method added.')}catch(e){setIsError(true);setMessage(e.message)}}
+  async function saveReservationPolicy(e){e.preventDefault();try{await api('/reservation-policy',{method:'PATCH',body:JSON.stringify({expiryHours:expiryHours===''?null:Number(expiryHours)})});setIsError(false);setMessage('Reservation policy saved.')}catch(e){setIsError(true);setMessage(e.message)}}
+  function openProduct(product=null){setEditingProduct(product);setProductForm(product?{code:product.code,name:product.name,size:product.size||'',retailPrice:String(product.retail_price),wholesalePrice:String(product.wholesale_price),reorderLevel:String(product.reorder_level||0)}:{code:'',name:'',size:'',retailPrice:'',wholesalePrice:'',reorderLevel:'0'});setProductModal(true)}
+  async function saveProduct(e){e.preventDefault();try{const saved=await api(editingProduct?`/products/${editingProduct.id}`:'/products',{method:editingProduct?'PATCH':'POST',body:JSON.stringify(productForm)});setProducts(current=>editingProduct?current.map(item=>item.id===saved.id?saved:item):[...current,saved]);setProductModal(false);setMessage(editingProduct?'Product and prices updated.':'Product added.');setIsError(false)}catch(e){setMessage(e.message);setIsError(true)}}
+  function openLocation(location=null){setEditingLocation(location);setLocationForm(location?{code:location.code,name:location.name}:{code:'',name:''});setLocationModal(true)}
+  async function saveLocation(e){e.preventDefault();try{const saved=await api(editingLocation?`/locations/${editingLocation.id}`:'/locations',{method:editingLocation?'PATCH':'POST',body:JSON.stringify(locationForm)});setLocations(current=>editingLocation?current.map(item=>item.id===saved.id?saved:item):[...current,saved]);setLocationModal(false);setMessage(editingLocation?'Business location updated.':'Business location added.');setIsError(false)}catch(e){setMessage(e.message);setIsError(true)}}
+  function openCarton(carton=null){setEditingCarton(carton);setCartonForm(carton?{code:carton.code,name:carton.name,price:String(carton.price),items:carton.items.map(item=>({productId:item.productId,quantity:String(item.quantity)}))}:{code:'',name:'',price:'',items:[{productId:'',quantity:'1'}]});setCartonModal(true)}
+  async function saveCarton(e){e.preventDefault();try{const saved=await api(editingCarton?`/cartons/${editingCarton.id}`:'/cartons',{method:editingCarton?'PATCH':'POST',body:JSON.stringify({...cartonForm,price:Number(cartonForm.price),items:cartonForm.items.map(item=>({...item,quantity:Number(item.quantity)}))})});setCartons(current=>editingCarton?current.map(item=>item.id===saved.id?saved:item):[...current,saved]);setCartonModal(false);setMessage(editingCarton?'Carton configuration updated.':'Carton configuration added.');setIsError(false)}catch(e){setMessage(e.message);setIsError(true)}}
+  async function toggleMethod(method){try{const updated=await api(`/payment-methods/${method.id}`,{method:'PATCH',body:JSON.stringify({active:!method.active})});setMethods(current=>current.map(item=>item.id===updated.id?updated:item));setIsError(false);setMessage(`${updated.name} ${updated.active?'enabled':'disabled'}.`)}catch(e){setMessage(e.message);setIsError(true)}}
+  return <><PageHeader title="System settings" subtitle="Configure the company, products, prices, locations, users, roles and system-wide policies." action={<button className="secondary" onClick={()=>navigate('/role-permissions')}>Roles and access</button>}/>
+    {message&&<div className={isError?'alert':'success-message'}>{message}</div>}
+    <div className="settings-shortcuts"><button className="secondary" onClick={()=>navigate('/employees')}><UsersIcon size={16}/>System users</button><button className="secondary" onClick={()=>navigate('/role-permissions')}><Settings size={16}/>Role access</button><button className="secondary" onClick={()=>navigate('/pricing')}><CreditCard size={16}/>Customer prices</button></div>
+    <div className="settings-grid">
+      <section className="card"><header><h3>Business profile and location</h3></header>{canManage?<form className="settings-form" onSubmit={saveCompany}><label>Company name<input required value={company.name} onChange={e=>setCompany({...company,name:e.target.value})}/></label><label>Phone<input value={company.phone} onChange={e=>setCompany({...company,phone:e.target.value})}/></label><label>Email<input type="email" value={company.email} onChange={e=>setCompany({...company,email:e.target.value})}/></label><label>Head office address<input value={company.address} onChange={e=>setCompany({...company,address:e.target.value})}/></label><button className="primary">Save business profile</button></form>:<p>{company.name}<br/>{company.phone}<br/>{company.email}<br/>{company.address}</p>}</section>
+      <section className="card"><header><h3>Payment methods</h3></header>{methods.map(method=><div className="setting-row" key={method.id}><span className="setting-icon"><CreditCard/></span><div><strong>{method.name}</strong><small>{method.active?'Active':'Inactive'} · manually recorded unless verified by integration</small></div>{canManage&&<button className="secondary" onClick={()=>toggleMethod(method)}>{method.active?'Disable':'Enable'}</button>}</div>)}{canManage&&<form className="settings-form" onSubmit={addMethod}><label>Add configurable method<input required value={newMethod} onChange={e=>setNewMethod(e.target.value)} placeholder="e.g. Cheque"/></label><button className="secondary">Add payment method</button></form>}</section>
+      <section className="card"><header><h3>Task email delivery</h3><span className={`badge ${emailSettings.configured?'success':'warning'}`}>{emailSettings.configured?'Configured':'Needs setup'}</span></header><p>{emailSettings.configured?`SMTP email is enabled${emailSettings.sender?` from ${emailSettings.sender}`:''}.`:'Task emails will not send until SMTP is configured.'}</p><small>Set SMTP_HOST, SMTP_PORT, SMTP_SECURE, SMTP_USER, SMTP_PASS and SMTP_FROM in the server .env file, then restart the backend. See .env.example. Passwords are not stored in business data.</small></section>
+      <section className="card"><header><h3>Stock reservation policy</h3></header>{canManage?<form className="settings-form" onSubmit={saveReservationPolicy}><label>Release unpaid reservations after hours<input type="number" min="1" max="720" value={expiryHours} onChange={e=>setExpiryHours(e.target.value)} placeholder="Leave blank to disable expiry"/></label><small>Cancelled reservations release immediately; paid reservations remain reserved until fulfilment.</small><button className="primary">Save reservation policy</button></form>:<p>{expiryHours?`Unpaid reservations expire after ${expiryHours} hours.`:'Unpaid reservations do not expire automatically.'}</p>}</section>
+    </div>
+    <div className="settings-grid">
+      <section className="card"><header><h3>Business locations</h3>{canManage&&<button className="secondary" onClick={()=>openLocation()}><Plus size={15}/>Add location</button>}</header>{locations.map(location=><div className="setting-row" key={location.id}><span className="setting-icon"><Warehouse/></span><div><strong>{location.name}</strong><small>{location.code}</small></div>{canManage&&<button className="secondary" onClick={()=>openLocation(location)}><Edit3 size={15}/>Edit</button>}</div>)}</section>
+      <section className="card"><header><h3>Product catalogue and prices</h3>{canManage&&<button className="secondary" onClick={()=>openProduct()}><Plus size={15}/>Add product</button>}</header>{products.map(product=><div className="setting-row" key={product.id}><span className="setting-icon"><Package/></span><div><strong>{product.name}</strong><small>{product.code} · KSh {Number(product.retail_price).toLocaleString()} retail · KSh {Number(product.wholesale_price).toLocaleString()} wholesale</small></div>{canManage&&<button className="secondary" onClick={()=>openProduct(product)}><Edit3 size={15}/>Edit</button>}</div>)}<button className="text-button" onClick={()=>navigate('/pricing')}>Manage customer-specific prices</button></section>
+      <section className="card"><header><h3>Carton configurations</h3>{canManage&&<button className="secondary" onClick={()=>openCarton()}><Plus size={15}/>Add carton</button>}</header>{cartons.map(carton=><div className="setting-row" key={carton.id}><span className="setting-icon"><Package/></span><div><strong>{carton.name}</strong><small>{carton.code} · KSh {Number(carton.price).toLocaleString()} · {(carton.items||[]).length} product types</small></div>{canManage&&<button className="secondary" onClick={()=>openCarton(carton)}><Edit3 size={15}/>Edit</button>}</div>)}</section>
+    </div>
+    {productModal&&<Modal title={editingProduct?'Edit product and prices':'Add product'} onClose={()=>setProductModal(false)}><form className="form-grid" onSubmit={saveProduct}>
+      <label>Product code<input required value={productForm.code} onChange={e=>setProductForm({...productForm,code:e.target.value})}/></label><label>Product name<input required value={productForm.name} onChange={e=>setProductForm({...productForm,name:e.target.value})}/></label>
+      <label>Size<input value={productForm.size} onChange={e=>setProductForm({...productForm,size:e.target.value})}/></label><label>Reorder level<input type="number" min="0" step="1" value={productForm.reorderLevel} onChange={e=>setProductForm({...productForm,reorderLevel:e.target.value})}/></label>
+      <label>Retail price<input type="number" min="0" step="0.01" required value={productForm.retailPrice} onChange={e=>setProductForm({...productForm,retailPrice:e.target.value})}/></label><label>Wholesale price<input type="number" min="0" step="0.01" required value={productForm.wholesalePrice} onChange={e=>setProductForm({...productForm,wholesalePrice:e.target.value})}/></label>
+      <div className="form-actions span"><button type="button" className="secondary" onClick={()=>setProductModal(false)}>Cancel</button><button className="primary">Save product</button></div>
+    </form></Modal>}
+    {locationModal&&<Modal title={editingLocation?'Edit business location':'Add business location'} onClose={()=>setLocationModal(false)}><form className="form-grid" onSubmit={saveLocation}><label>Location code<input required value={locationForm.code} onChange={e=>setLocationForm({...locationForm,code:e.target.value})}/></label><label>Location name<input required value={locationForm.name} onChange={e=>setLocationForm({...locationForm,name:e.target.value})}/></label><div className="form-actions span"><button type="button" className="secondary" onClick={()=>setLocationModal(false)}>Cancel</button><button className="primary">Save location</button></div></form></Modal>}
+    {cartonModal&&<Modal title={editingCarton?'Edit carton configuration':'Add carton configuration'} onClose={()=>setCartonModal(false)}><form className="form-grid" onSubmit={saveCarton}>
+      <label>Carton code<input required value={cartonForm.code} onChange={e=>setCartonForm({...cartonForm,code:e.target.value})}/></label><label>Carton name<input required value={cartonForm.name} onChange={e=>setCartonForm({...cartonForm,name:e.target.value})}/></label><label className="span">Selling price<input type="number" min="0" step="0.01" required value={cartonForm.price} onChange={e=>setCartonForm({...cartonForm,price:e.target.value})}/></label>
+      <div className="span carton-parts"><strong>Products in this carton</strong>{cartonForm.items.map((item,index)=><div className="carton-part" key={index}><select required value={item.productId} onChange={e=>setCartonForm(current=>({...current,items:current.items.map((part,i)=>i===index?{...part,productId:e.target.value}:part)}))}><option value="">Select product</option>{products.map(product=><option key={product.id} value={product.id}>{product.name}</option>)}</select><input aria-label="Product quantity in carton" type="number" min="1" step="1" required value={item.quantity} onChange={e=>setCartonForm(current=>({...current,items:current.items.map((part,i)=>i===index?{...part,quantity:e.target.value}:part)}))}/>{cartonForm.items.length>1&&<button type="button" className="secondary" onClick={()=>setCartonForm(current=>({...current,items:current.items.filter((_,i)=>i!==index)}))}>Remove</button>}</div>)}<button type="button" className="secondary" onClick={()=>setCartonForm(current=>({...current,items:[...current.items,{productId:'',quantity:'1'}]}))}><Plus size={15}/>Add product</button></div>
+      <div className="form-actions span"><button type="button" className="secondary" onClick={()=>setCartonModal(false)}>Cancel</button><button className="primary">Save carton</button></div>
+    </form></Modal>}
+  </>;
+}
+
+function PermissionGate({permissions,permission,children}){
+  return permissions.includes(permission)?children:<section className="alert" role="alert">Your role does not have access to this system area. Ask an administrator to review your permissions.</section>;
+}
+function App(){
+  const [user,setUser]=useState(()=>JSON.parse(localStorage.getItem('dreams_user')||'null'));
+  const [permissions,setPermissions]=useState(null);
+  useEffect(()=>{
+    let active=true;
+    if(!user||!getToken()){setPermissions([]);return()=>{active=false}}
+    setPermissions(null);
+    api('/me/permissions').then(value=>{if(active)setPermissions(value)}).catch(()=>{
+      if(active){localStorage.removeItem('dreams_token');localStorage.removeItem('dreams_user');setUser(null);setPermissions([])}
+    });
+    return()=>{active=false};
+  },[user?.id,user?.role]);
+  const routes=[
+    ['/', 'dashboard.read', <Dashboard/>],['/pos','pos.use',<POS/>],['/inventory','inventory.read',<Inventory/>],
+    ['/transfers','transfers.read',<Transfers/>],['/orders','orders.read',<Orders/>],['/customers','customers.read',<Customers/>],
+    ['/finance','finance.read',<Finance/>],['/employees','employees.read',<Employees/>],['/calendar','calendar.read',<Calendar/>],
+    ['/tasks','tasks.read',<Tasks/>],['/announcements','announcements.read',<Announcements/>],['/documents','documents.read',<Documents/>],
+    ['/reports','reports.read',<Reports/>],['/receipts','receipts.read',<Receipts/>],['/audit','settings.manage',<AuditControls/>],
+    ['/stock-adjustments','stock-adjustments.read',<StockAdjustments/>],
+    ['/stocktaking','stocktaking.read',<Stocktaking/>],['/returns','finance.read',<Returns/>],['/refunds','finance.read',<Refunds/>],
+    ['/attendance','attendance.read',<Attendance/>],['/leave','leave.read',<Leave permissions={permissions}/>],['/pricing','pricing.read',<Pricing/>],
+    ['/projects','projects.read',<Projects/>],['/role-permissions','settings.manage',<RolePermissions/>],['/settings','settings.manage',<SystemSettings/>]
+  ];
+  return <BrowserRouter>
+    <Routes>
+      <Route path="/login" element={!getToken()?<Login setUser={setUser}/>:<Navigate to="/"/>}/>
+      <Route path="*" element={getToken()&&user?(permissions===null?<main className="content">Loading your access profile…</main>:<Shell user={user} setUser={setUser} permissions={permissions}>
+        <Routes>{routes.map(([path,permission,component])=><Route key={path} path={path} element={<PermissionGate permissions={permissions} permission={permission}>{component}</PermissionGate>}/>)}<Route path="*" element={<Navigate to="/"/>}/></Routes>
+      </Shell>):<Navigate to="/login"/>}/>
+    </Routes>
+  </BrowserRouter>;
+}
+createRoot(document.getElementById('root')).render(<App />);
