@@ -7,6 +7,7 @@ const clientDir = path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig({
   root: clientDir,
+  envDir: path.resolve(clientDir, '..'),
   publicDir: path.resolve(clientDir, 'public'),
   plugins: [react()],
   server: {

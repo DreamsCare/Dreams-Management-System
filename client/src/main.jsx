@@ -11,7 +11,7 @@ import {
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import './styles.css';
 
-const API = '/api';
+const API = `${(import.meta.env.VITE_API_URL || '').replace(/\/+$/, '')}/api`;
 const BRAND_LOGO = import.meta.env.DEV ? '/public/logo-gold-ohne-text.png' : '/logo-gold-ohne-text.png';
 const getToken = () => localStorage.getItem('dreams_token');
 async function api(path, options = {}) {
@@ -37,7 +37,7 @@ function Login({ setUser }) {
   async function submit(e){
     e.preventDefault(); setLoading(true);setError('');
     try {
-      const data=await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email,password})}).then(r=>r.json());
+      const data=await fetch(`${API}/auth/login`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email,password})}).then(r=>r.json());
       if(!data.token) throw new Error(data.error||'Login failed');
       localStorage.setItem('dreams_token',data.token);localStorage.setItem('dreams_user',JSON.stringify(data.user));
       setUser(data.user);navigate('/');
