@@ -62,9 +62,7 @@ function seed() {
 }
 
 let db = fs.existsSync(dataFile) ? JSON.parse(fs.readFileSync(dataFile, 'utf8')) : seed();
-for (const key of ['cashierSessions', 'cashMovements', 'paymentMethods']) {
-  if (!Array.isArray(db[key])) db[key] = [];
-}
+if (!Array.isArray(db.paymentMethods)) db.paymentMethods = [];
 for (const key of ['rolePermissions', 'events', 'announcements', 'tasks', 'locations', 'products', 'cartons', 'users']) {
   if (!Array.isArray(db[key])) db[key] = [];
 }
@@ -103,13 +101,13 @@ const permissionCatalog = [
   'transfers.read', 'orders.read', 'customers.read', 'finance.read', 'employees.read',
   'attendance.read', 'leave.read', 'calendar.read', 'tasks.read', 'projects.read',
   'announcements.read', 'documents.read', 'reports.read', 'receipts.read', 'pricing.read', 'settings.manage',
-  'sales.credit', 'cashier_sessions.approve'
+  'sales.credit'
 ];
 const defaultRolePermissions = {
   'System Administrator': permissionCatalog,
   'Managing Director': permissionCatalog,
   'Operations Manager': permissionCatalog,
-  'Finance Officer': ['dashboard.read', 'pos.use', 'orders.read', 'customers.read', 'finance.read', 'calendar.read', 'tasks.read', 'announcements.read', 'reports.read', 'receipts.read', 'pricing.read', 'settings.manage', 'sales.credit', 'cashier_sessions.approve'],
+  'Finance Officer': ['dashboard.read', 'pos.use', 'orders.read', 'customers.read', 'finance.read', 'calendar.read', 'tasks.read', 'announcements.read', 'reports.read', 'receipts.read', 'pricing.read', 'settings.manage', 'sales.credit'],
   'Warehouse Manager': ['dashboard.read', 'inventory.read', 'stock-adjustments.read', 'stocktaking.read', 'transfers.read', 'orders.read', 'calendar.read', 'tasks.read', 'announcements.read', 'documents.read'],
   'Warehouse Employee': ['dashboard.read', 'inventory.read', 'stocktaking.read', 'transfers.read', 'calendar.read', 'tasks.read', 'announcements.read'],
   'Sales Employee': ['dashboard.read', 'pos.use', 'inventory.read', 'orders.read', 'customers.read', 'calendar.read', 'tasks.read', 'announcements.read', 'receipts.read'],
@@ -149,39 +147,17 @@ async function sendTaskEmail(task) {
   return recipient;
 }
 const orderStatuses = ['New', 'Pending confirmation', 'Confirmed', 'Awaiting payment', 'Partially paid', 'Paid', 'Processing', 'Ready for collection', 'Ready for dispatch', 'Dispatched', 'Delivered', 'Completed', 'Cancelled'];
-const isSupervisor = user => hasPermission(user, 'cashier_sessions.approve');
 const canAuthorizeCredit = user => hasPermission(user, 'sales.credit');
 const canManageSettings = user => hasPermission(user, 'settings.manage');
 const canManageAccounts = user => ['System Administrator', 'Managing Director'].includes(user.role);
 const canAccessLocation = (user, locationId) => !user.locationId || user.locationId === locationId;
+const officeLocation = () => db.locations.find(location => String(location.code || '').toUpperCase() === 'OFF')
+  || db.locations.find(location => String(location.name || '').trim().toLowerCase() === 'office');
+const isOfficeEmployee = user => Boolean(officeLocation() && user.locationId === officeLocation().id);
+const isOfficeLocation = locationId => Boolean(officeLocation() && locationId === officeLocation().id);
 const locationScope = user => rows => rows.filter(row => canAccessLocation(user, row.locationId || row.location_id));
-const findActiveSession = userId => db.cashierSessions.find(s => s.cashierId === userId && s.status === 'Open');
-function sessionSummary(session) {
-  const refunds = db.refunds.filter(r => r.cashierSessionId === session.id);
-  const movements = db.cashMovements.filter(m => m.sessionId === session.id && m.status === 'Approved');
-  const methodTotals = {};
-  for (const sale of db.sales) for (const payment of sale.payments || []) {
-    if (payment.cashierSessionId !== session.id && !(payment.cashierSessionId === undefined && sale.cashierSessionId === session.id)) continue;
-    const method = payment.method || 'Other';
-    methodTotals[method] = (methodTotals[method] || 0) + Number(payment.amount || 0);
-  }
-  const cashSales = methodTotals.Cash || 0;
-  const mpesaSales = methodTotals['M-Pesa'] || 0;
-  const cashRefunds = refunds.filter(r => String(r.method).toLowerCase() === 'cash').reduce((sum, r) => sum + Number(r.amount || 0), 0);
-  const movementIn = movements.filter(m => m.type === 'in').reduce((sum, m) => sum + Number(m.amount), 0);
-  const movementOut = movements.filter(m => m.type === 'out').reduce((sum, m) => sum + Number(m.amount), 0);
-  const otherCollections = Object.fromEntries(Object.entries(methodTotals).filter(([method]) => !['Cash', 'M-Pesa', 'Credit'].includes(method)));
-  const expectedClosingCash = Number(session.openingCash || 0) + cashSales - cashRefunds + movementIn - movementOut;
-  return {
-    ...session, cashier_name: db.users.find(u => u.id === session.cashierId)?.name || 'Unknown',
-    closing_employee_name: db.users.find(u => u.id === session.closedBy)?.name || '',
-    cashSales, mpesaSales, otherCollections, refunds: refunds.reduce((sum, r) => sum + Number(r.amount || 0), 0),
-    cashRefunds, movementIn, movementOut, expectedClosingCash,
-    actualClosingCash: session.actualClosingCash ?? null,
-    cashVariance: session.cashVariance ?? null,
-    movements: db.cashMovements.filter(m => m.sessionId === session.id)
-  };
-}
+const has24Packs = carton => Array.isArray(carton?.items)
+  && carton.items.reduce((sum, item) => sum + Number(item.quantity || 0), 0) === 24;
 function paymentMethod(name) {
   return db.paymentMethods.find(m => m.active && m.name.toLowerCase() === String(name || '').trim().toLowerCase());
 }
@@ -263,7 +239,7 @@ app.post('/api/auth/login', (req, res) => {
   const token = jwt.sign({ id: user.id, role: user.role, tokenVersion: user.tokenVersion }, jwtSecret, { expiresIn: '12h' });
   db.audit.push({ id: id('ACT'), userId: user.id, type: 'USER_LOGIN', reference: user.email, details: {}, location: user.locationId || null, createdAt: new Date().toISOString() });
   save();
-  res.json({ token, user: { id: user.id, name: user.name, role: user.role } });
+  res.json({ token, user: { id: user.id, name: user.name, role: user.role, locationId: user.locationId || '' } });
 });
 
 app.use('/api', (req, res, next) => {
@@ -304,7 +280,6 @@ app.use('/api', (req, res, next) => {
   if (/^\/dashboard$/.test(route)) required = ['dashboard.read'];
   else if (/^\/receipts(\/|$)/.test(route)) required = ['receipts.read'];
   else if (/^\/sales(\/|$)/.test(route)) required = method === 'GET' ? ['pos.use', 'reports.read', 'finance.read'] : ['pos.use'];
-  else if (/^\/cashier-sessions(\/|$)/.test(route)) required = ['pos.use'];
   else if (/^\/inventory(\/|$)/.test(route)) required = ['inventory.read'];
   else if (/^\/(stock-adjustments)(\/|$)/.test(route)) required = ['stock-adjustments.read'];
   else if (/^\/stocktaking(\/|$)/.test(route)) required = ['stocktaking.read'];
@@ -384,7 +359,7 @@ app.patch('/api/users/:id', (req, res) => {
   if (locationId && !db.locations.some(location => location.id === locationId)) return res.status(400).json({ error: 'Select a valid business location' });
   if (req.body.password !== undefined && String(req.body.password).length < 8) return res.status(400).json({ error: 'Password must be at least 8 characters' });
   if (user.id === req.user.id && !active) return res.status(400).json({ error: 'You cannot deactivate your own account' });
-  if (!active && db.cashierSessions.some(session => session.cashierId === user.id && session.status === 'Open')) return res.status(409).json({ error: 'Close this user’s open cashier session before deactivating the account' });
+
   if (user.role === 'System Administrator' && (role !== user.role || !active) && db.users.filter(entry => entry.role === 'System Administrator' && entry.active !== false).length === 1) {
     return res.status(400).json({ error: 'The last active System Administrator account cannot be disabled or reassigned' });
   }
@@ -432,7 +407,12 @@ app.patch('/api/products/:id', (req, res) => {
   res.json(product);
 });
 app.get('/api/cartons', (req, res) => res.json(db.cartons));
-app.get('/api/locations', (req, res) => res.json(db.locations.filter(location => canAccessLocation(req.user, location.id))));
+app.get('/api/locations', (req, res) => {
+  const office = officeLocation();
+  if (req.query.officeOnly === 'true') return res.json(office ? [office] : []);
+  if (req.query.includeOffice === 'true') return res.json(db.locations);
+  res.json(db.locations.filter(location => canAccessLocation(req.user, location.id)));
+});
 app.post('/api/locations', (req, res) => {
   if (!canManageSettings(req.user)) return res.status(403).json({ error: 'You are not authorized to manage business locations' });
   const code = String(req.body.code || '').trim();
@@ -465,6 +445,7 @@ app.post('/api/cartons', (req, res) => {
   if (!code || !name || !Number.isFinite(price) || price < 0 || !items.length) return res.status(400).json({ error: 'Code, name, a valid price and at least one product are required' });
   if (db.cartons.some(carton => carton.code.toLowerCase() === code.toLowerCase())) return res.status(409).json({ error: 'A carton with this code already exists' });
   if (items.some(item => !db.products.some(product => product.id === item.productId) || !Number.isInteger(item.quantity) || item.quantity < 1)) return res.status(400).json({ error: 'Carton products and quantities must be valid' });
+  if (items.reduce((sum, item) => sum + item.quantity, 0) !== 24) return res.status(400).json({ error: 'A carton must contain exactly 24 packs' });
   const carton = { id: id('CART'), code, name, price, items };
   db.cartons.push(carton); save(); audit(req, 'CARTON_CREATED', carton.code);
   res.status(201).json(carton);
@@ -480,6 +461,7 @@ app.patch('/api/cartons/:id', (req, res) => {
   if (!code || !name || !Number.isFinite(price) || price < 0 || !items.length) return res.status(400).json({ error: 'Code, name, a valid price and at least one product are required' });
   if (db.cartons.some(entry => entry.id !== carton.id && entry.code.toLowerCase() === code.toLowerCase())) return res.status(409).json({ error: 'A carton with this code already exists' });
   if (items.some(item => !db.products.some(product => product.id === item.productId) || !Number.isInteger(item.quantity) || item.quantity < 1)) return res.status(400).json({ error: 'Carton products and quantities must be valid' });
+  if (items.reduce((sum, item) => sum + item.quantity, 0) !== 24) return res.status(400).json({ error: 'A carton must contain exactly 24 packs' });
   Object.assign(carton, { code, name, price, items });
   save(); audit(req, 'CARTON_UPDATED', carton.code);
   res.json(carton);
@@ -506,17 +488,26 @@ app.get('/api/inventory', (req, res) => {
 app.post('/api/inventory/stock-in', (req, res) => {
   const reference = ref('STK');
   if (!canAccessLocation(req.user, req.body.locationId)) return res.status(403).json({ error: 'You do not have access to this business location' });
+  if (!isOfficeLocation(req.body.locationId)) return res.status(403).json({ error: 'Incoming stock must first be recorded at the Office' });
   if (!db.locations.find(l => l.id === req.body.locationId)) {
     return res.status(400).json({ error: 'Location not found' });
   }
-  for (const item of req.body.items || []) {
-    const quantity = Number(item.quantity);
-    if (!db.products.find(p => p.id === item.productId) || !Number.isInteger(quantity) || quantity <= 0) {
+  const incomingItems = Array.isArray(req.body.items) ? req.body.items : [];
+  if (!incomingItems.length) return res.status(400).json({ error: 'Stock-in items are required' });
+  const normalizedItems = [];
+  for (const item of incomingItems) {
+    if (!item || typeof item !== 'object') return res.status(400).json({ error: 'Invalid stock-in item' });
+    const enteredQuantity = Number(item.quantity);
+    const unit = String(item.unit || 'Pack').toLowerCase();
+    if (!db.products.find(p => p.id === item.productId) || !Number.isInteger(enteredQuantity) || enteredQuantity <= 0 || !['pack', 'carton'].includes(unit)) {
       return res.status(400).json({ error: 'Invalid stock-in item' });
     }
+    normalizedItems.push({ productId: item.productId, quantity: enteredQuantity * (unit === 'carton' ? 24 : 1) });
+  }
+  for (const item of normalizedItems) {
     const row = db.inventory.find(r => r.location_id === req.body.locationId && r.product_id === item.productId);
-    if (row) row.quantity += Number(item.quantity);
-    else db.inventory.push({ location_id: req.body.locationId, product_id: item.productId, quantity, reserved_quantity: 0, reorder_level: db.products.find(p => p.id === item.productId)?.reorder_level || 0 });
+    if (row) row.quantity += item.quantity;
+    else db.inventory.push({ location_id: req.body.locationId, product_id: item.productId, quantity: item.quantity, reserved_quantity: 0, reorder_level: db.products.find(p => p.id === item.productId)?.reorder_level || 0 });
   }
   audit(req, 'STOCK_IN', reference, req.body); res.status(201).json({ reference });
 });
@@ -525,20 +516,46 @@ app.get('/api/transfers', (req, res) => res.json(db.transfers.filter(t => canAcc
   ...t, from_name: db.locations.find(l => l.id === t.fromLocationId)?.name, to_name: db.locations.find(l => l.id === t.toLocationId)?.name
 }))));
 app.post('/api/transfers', (req, res) => {
-  if (!canAccessLocation(req.user, req.body.fromLocationId) || !canAccessLocation(req.user, req.body.toLocationId)) return res.status(403).json({ error: 'You do not have access to one or more transfer locations' });
+  if (!canAccessLocation(req.user, req.body.fromLocationId)) return res.status(403).json({ error: 'You do not have access to the sending location' });
   if (!db.locations.find(l => l.id === req.body.fromLocationId) || !db.locations.find(l => l.id === req.body.toLocationId)) {
     return res.status(400).json({ error: 'Transfer location not found' });
+  }
+  if (!officeLocation()) return res.status(409).json({ error: 'Office location is not configured' });
+  if (!isOfficeLocation(req.body.fromLocationId) && !isOfficeLocation(req.body.toLocationId)) {
+    return res.status(400).json({ error: 'All stock transfers must pass through the Office' });
   }
   if (req.body.fromLocationId === req.body.toLocationId) {
     return res.status(400).json({ error: 'Sending and receiving locations must be different' });
   }
   if (!(req.body.items || []).length) return res.status(400).json({ error: 'Transfer items are required' });
+  const items = [];
   for (const item of req.body.items) {
-    if (!db.products.find(p => p.id === item.productId) || !Number.isInteger(Number(item.quantity)) || Number(item.quantity) <= 0) {
+    if (!item || typeof item !== 'object') return res.status(400).json({ error: 'Invalid transfer item' });
+    const quantity = Number(item.quantity);
+    const unit = String(item.unit || 'Pack').toLowerCase();
+    if (!db.products.find(p => p.id === item.productId) || !Number.isInteger(quantity) || quantity <= 0 || !['pack', 'carton'].includes(unit)) {
       return res.status(400).json({ error: 'Invalid transfer item' });
     }
+    items.push({ productId: item.productId, unit: unit === 'carton' ? 'Carton' : 'Pack', unitQuantity: quantity, quantity: quantity * (unit === 'carton' ? 24 : 1) });
   }
-  const transfer = { id: id('TRF'), reference: ref('TRF'), fromLocationId: req.body.fromLocationId, toLocationId: req.body.toLocationId, items: req.body.items, status: 'Pending approval', created_at: new Date().toISOString() };
+  const transferQuantities = {};
+  for (const item of items) transferQuantities[item.productId] = (transferQuantities[item.productId] || 0) + item.quantity;
+  for (const [productId, quantity] of Object.entries(transferQuantities)) {
+    if (available(req.body.fromLocationId, productId) < quantity) {
+      return res.status(400).json({ error: `Insufficient available stock for ${db.products.find(product => product.id === productId)?.name || productId}` });
+    }
+  }
+  for (const [productId, quantity] of Object.entries(transferQuantities)) {
+    db.inventory.find(row => row.location_id === req.body.fromLocationId && row.product_id === productId).quantity -= quantity;
+  }
+  const sentAt = new Date().toISOString();
+  const senderName = db.users.find(user => user.id === req.user.id)?.name || 'Unknown employee';
+  const transfer = {
+    id: id('TRF'), reference: ref('TRF'), fromLocationId: req.body.fromLocationId, toLocationId: req.body.toLocationId,
+    items, status: 'In transit', createdBy: req.user.id, createdByName: senderName,
+    sentBy: req.user.id, sentByName: senderName, sentAt, stockDispatched: true, created_at: sentAt,
+    history: [{ action: 'Transfer sent', employeeId: req.user.id, employeeName: senderName, createdAt: sentAt }]
+  };
   db.transfers.push(transfer); save(); audit(req, 'STOCK_TRANSFER_CREATED', transfer.reference);
   res.status(201).json(transfer);
 });
@@ -546,22 +563,37 @@ app.patch('/api/transfers/:id/receive', (req, res) => {
   releaseExpiredReservations();
   const transfer = db.transfers.find(t => t.id === req.params.id);
   if (!transfer) return res.status(404).json({ error: 'Transfer not found' });
-  if (!canAccessLocation(req.user, transfer.fromLocationId) || !canAccessLocation(req.user, transfer.toLocationId)) return res.status(403).json({ error: 'You do not have access to this transfer' });
+  if (!canAccessLocation(req.user, transfer.toLocationId)) return res.status(403).json({ error: 'Only an employee authorized for the receiving location can confirm receipt' });
   if (transfer.status === 'Received') return res.status(409).json({ error: 'Transfer already received' });
-  for (const item of transfer.items || []) {
-    const from = db.inventory.find(r => r.location_id === transfer.fromLocationId && r.product_id === item.productId);
-    if (!from || from.quantity - from.reserved_quantity < Number(item.quantity)) {
-      return res.status(400).json({ error: 'Insufficient available stock at sending location' });
+  const receivedByName = String(req.body.receivedByName || '').trim();
+  if (!receivedByName) return res.status(400).json({ error: 'Enter the name of the person receiving the stock' });
+  const transferQuantities = {};
+  for (const item of transfer.items || []) transferQuantities[item.productId] = (transferQuantities[item.productId] || 0) + Number(item.quantity);
+  if (!transfer.stockDispatched) {
+    for (const [productId, quantity] of Object.entries(transferQuantities)) {
+      const from = db.inventory.find(row => row.location_id === transfer.fromLocationId && row.product_id === productId);
+      if (!from || from.quantity - from.reserved_quantity < quantity) {
+        return res.status(400).json({ error: 'Insufficient available stock at sending location' });
+      }
     }
   }
-  for (const item of transfer.items || []) {
-    const from = db.inventory.find(r => r.location_id === transfer.fromLocationId && r.product_id === item.productId);
-    const to = db.inventory.find(r => r.location_id === transfer.toLocationId && r.product_id === item.productId);
-    from.quantity -= Number(item.quantity);
-    if (to) to.quantity += Number(item.quantity);
-    else db.inventory.push({ location_id: transfer.toLocationId, product_id: item.productId, quantity: Number(item.quantity), reserved_quantity: 0, reorder_level: db.products.find(p => p.id === item.productId)?.reorder_level || 0 });
+  for (const [productId, quantity] of Object.entries(transferQuantities)) {
+    const to = db.inventory.find(row => row.location_id === transfer.toLocationId && row.product_id === productId);
+    if (!transfer.stockDispatched) {
+      const from = db.inventory.find(row => row.location_id === transfer.fromLocationId && row.product_id === productId);
+      from.quantity -= quantity;
+    }
+    if (to) to.quantity += quantity;
+    else db.inventory.push({ location_id: transfer.toLocationId, product_id: productId, quantity, reserved_quantity: 0, reorder_level: db.products.find(p => p.id === productId)?.reorder_level || 0 });
   }
-  transfer.status = 'Received'; save(); audit(req, 'STOCK_TRANSFER_RECEIVED', transfer.reference);
+  const receivedAt = new Date().toISOString();
+  const receiverName = db.users.find(user => user.id === req.user.id)?.name || 'Unknown employee';
+  transfer.status = 'Received';
+  transfer.receivedByName = receivedByName; transfer.receivedAt = receivedAt;
+  transfer.confirmedBy = req.user.id; transfer.confirmedByName = receiverName; transfer.confirmedAt = receivedAt;
+  transfer.stockDispatched = true;
+  transfer.history = [...(transfer.history || []), { action: 'Transfer received and confirmed', receivedByName, employeeId: req.user.id, employeeName: receiverName, createdAt: receivedAt }];
+  save(); audit(req, 'STOCK_TRANSFER_RECEIVED', transfer.reference, { receivedByName, confirmedBy: req.user.id, confirmedByName: receiverName, receivedAt });
   res.json(transfer);
 });
 
@@ -615,79 +647,6 @@ app.patch('/api/reservation-policy', (req, res) => {
   res.json({ expiryHours });
 });
 
-app.get('/api/cashier-sessions/current', (req, res) => {
-  const session = findActiveSession(req.user.id);
-  res.json(session ? sessionSummary(session) : null);
-});
-app.get('/api/cashier-sessions', (req, res) => res.json(db.cashierSessions.filter(session => canAccessLocation(req.user, session.locationId)).map(sessionSummary)));
-app.post('/api/cashier-sessions', (req, res) => {
-  if (findActiveSession(req.user.id)) return res.status(409).json({ error: 'You already have an open cashier session' });
-  const openingCash = Number(req.body.openingCash);
-  if (!Number.isFinite(openingCash) || openingCash < 0) return res.status(400).json({ error: 'Opening cash must be a non-negative amount' });
-  if (req.body.locationId && !db.locations.some(l => l.id === req.body.locationId)) return res.status(400).json({ error: 'Location not found' });
-  const locationId = req.body.locationId || req.user.locationId || '';
-  if (!locationId || !canAccessLocation(req.user, locationId)) return res.status(403).json({ error: 'Select a business location you are authorized to access' });
-  const session = {
-    id: id('CS'), cashierId: req.user.id, locationId,
-    openingCash, openedAt: new Date().toISOString(), status: 'Open', movements: []
-  };
-  db.cashierSessions.push(session); save(); audit(req, 'CASHIER_SESSION_OPENED', session.id);
-  res.status(201).json(sessionSummary(session));
-});
-app.post('/api/cashier-sessions/:id/movements', (req, res) => {
-  const session = db.cashierSessions.find(s => s.id === req.params.id && s.cashierId === req.user.id && s.status === 'Open');
-  if (!session) return res.status(404).json({ error: 'Open cashier session not found' });
-  const amount = Number(req.body.amount);
-  const type = req.body.type;
-  if (!['in', 'out'].includes(type) || !Number.isFinite(amount) || amount <= 0 || !String(req.body.reason || '').trim()) {
-    return res.status(400).json({ error: 'A valid movement type, positive amount, and reason are required' });
-  }
-  const movement = {
-    id: id('MOV'), sessionId: session.id, cashierId: req.user.id, type, amount,
-    reason: String(req.body.reason).trim(), status: isSupervisor(req.user) ? 'Approved' : 'Pending approval',
-    approvedBy: isSupervisor(req.user) ? req.user.id : null, createdAt: new Date().toISOString()
-  };
-  db.cashMovements.push(movement); save(); audit(req, 'CASH_MOVEMENT_RECORDED', movement.id, { type, amount, status: movement.status });
-  res.status(201).json(movement);
-});
-app.patch('/api/cashier-sessions/:id/movements/:movementId/approve', (req, res) => {
-  if (!isSupervisor(req.user)) return res.status(403).json({ error: 'Supervisor approval is required' });
-  const session = db.cashierSessions.find(entry => entry.id === req.params.id);
-  if (!session) return res.status(404).json({ error: 'Cashier session not found' });
-  if (!canAccessLocation(req.user, session.locationId)) return res.status(403).json({ error: 'You do not have access to this business location' });
-  const movement = db.cashMovements.find(m => m.id === req.params.movementId && m.sessionId === req.params.id);
-  if (!movement) return res.status(404).json({ error: 'Cash movement not found' });
-  if (movement.status !== 'Pending approval') return res.status(409).json({ error: 'Cash movement is not pending approval' });
-  movement.status = 'Approved'; movement.approvedBy = req.user.id; movement.approvedAt = new Date().toISOString();
-  save(); audit(req, 'CASH_MOVEMENT_APPROVED', movement.id);
-  res.json(movement);
-});
-app.post('/api/cashier-sessions/:id/close', (req, res) => {
-  const session = db.cashierSessions.find(s => s.id === req.params.id && s.cashierId === req.user.id && s.status === 'Open');
-  if (!session) return res.status(404).json({ error: 'Open cashier session not found' });
-  if (db.cashMovements.some(m => m.sessionId === session.id && m.status === 'Pending approval')) return res.status(409).json({ error: 'Pending cash movements must be approved before closing' });
-  const actualClosingCash = Number(req.body.actualClosingCash);
-  if (!Number.isFinite(actualClosingCash) || actualClosingCash < 0) return res.status(400).json({ error: 'Actual closing cash must be a non-negative amount' });
-  const expected = sessionSummary(session).expectedClosingCash;
-  const variance = actualClosingCash - expected;
-  session.actualClosingCash = actualClosingCash; session.cashVariance = variance;
-  session.closedAt = new Date().toISOString(); session.closedBy = req.user.id;
-  session.status = Math.abs(variance) < 0.01 ? 'Closed' : 'Pending approval';
-  save(); audit(req, 'CASHIER_SESSION_CLOSED', session.id, { expected, actualClosingCash, variance, status: session.status });
-  res.json(sessionSummary(session));
-});
-app.patch('/api/cashier-sessions/:id/approve', (req, res) => {
-  if (!isSupervisor(req.user)) return res.status(403).json({ error: 'Supervisor approval is required' });
-  const session = db.cashierSessions.find(s => s.id === req.params.id);
-  if (!session) return res.status(404).json({ error: 'Cashier session not found' });
-  if (!canAccessLocation(req.user, session.locationId)) return res.status(403).json({ error: 'You do not have access to this business location' });
-  if (session.status !== 'Pending approval') return res.status(409).json({ error: 'Cashier session is not pending approval' });
-  if (session.closedBy === req.user.id) return res.status(403).json({ error: 'A different supervisor must approve the cash variance' });
-  session.status = 'Closed'; session.approvedBy = req.user.id; session.approvedAt = new Date().toISOString();
-  save(); audit(req, 'CASHIER_VARIANCE_APPROVED', session.id, { variance: session.cashVariance });
-  res.json(sessionSummary(session));
-});
-
 app.get('/api/sales', (req, res) => res.json(db.sales.filter(s => canAccessLocation(req.user, s.locationId)).map(s => ({
   ...s, location_name: db.locations.find(l => l.id === s.locationId)?.name, cashier_name: db.users.find(u => u.id === s.cashierId)?.name,
   customer_name: db.customers.find(c => c.id === s.customerId)?.name || ''
@@ -697,9 +656,10 @@ app.post('/api/sales', (req, res) => {
   if (!canAccessLocation(req.user, req.body.locationId)) return res.status(403).json({ error: 'You do not have access to this business location' });
   if (!db.locations.find(l => l.id === req.body.locationId)) return res.status(400).json({ error: 'Location not found' });
   if (!(req.body.items || []).length) return res.status(400).json({ error: 'Sale items are required' });
-  const session = findActiveSession(req.user.id);
-  if (!session) return res.status(409).json({ error: 'Open a cashier session before completing a POS sale' });
-  if (session.locationId && session.locationId !== req.body.locationId) return res.status(400).json({ error: 'Sale location must match the open cashier session' });
+  if (!officeLocation()) return res.status(409).json({ error: 'Office location is not configured' });
+  if (!isOfficeEmployee(req.user) || !isOfficeLocation(req.body.locationId)) {
+    return res.status(403).json({ error: 'Only employees assigned to the Office can sell, and sales must use Office stock' });
+  }
   const deductions = {};
   const pricedItems = [];
   for (const item of req.body.items || []) {
@@ -708,6 +668,7 @@ app.post('/api/sales', (req, res) => {
     if (item.cartonId) {
       const carton = db.cartons.find(c => c.id === item.cartonId);
       if (!carton) return res.status(400).json({ error: 'Carton not found' });
+      if (!has24Packs(carton)) return res.status(400).json({ error: `Carton ${carton.name} must contain exactly 24 packs` });
       for (const component of carton.items) deductions[component.productId] = (deductions[component.productId] || 0) + component.quantity * Number(item.quantity);
       pricedItems.push({ ...item, quantity, unitPrice: Number(carton.price) });
     } else {
@@ -731,7 +692,7 @@ app.post('/api/sales', (req, res) => {
     const method = paymentMethod(p.method);
     const amount = Number(p.amount);
     if (!method || !Number.isFinite(amount) || amount <= 0) return res.status(400).json({ error: 'Each payment must use an active method and a positive amount' });
-    payments.push({ method: method.name, amount, verificationStatus: 'manually_recorded', recordedBy: req.user.id, cashierSessionId: session.id, recordedAt: new Date().toISOString() });
+    payments.push({ method: method.name, amount, verificationStatus: 'manually_recorded', recordedBy: req.user.id, recordedAt: new Date().toISOString() });
   }
   const allocated = payments.reduce((sum, p) => sum + p.amount, 0);
   if (Math.abs(allocated - total) > 0.01) return res.status(400).json({ error: 'Payments and authorized credit must add up to the sale total' });
@@ -757,7 +718,7 @@ app.post('/api/sales', (req, res) => {
     items: pricedItems.map(item => ({ ...item, name: item.productId ? db.products.find(p => p.id === item.productId)?.name : db.cartons.find(c => c.id === item.cartonId)?.name, size: item.productId ? (db.products.find(p => p.id === item.productId)?.size || '') : '' })),
     payments, discount, subtotal, total, amountPaid: total - creditAmount, balanceDue: creditAmount,
     paymentStatus: creditAmount ? 'Credit outstanding' : 'Paid', status: 'Completed',
-    cashierId: req.user.id, cashierSessionId: session.id, created_at: new Date().toISOString()
+    cashierId: req.user.id, created_at: new Date().toISOString()
   };
   db.sales.push(sale); save(); audit(req, 'SALE_COMPLETED', sale.receipt_number);
   res.status(201).json(sale);
@@ -790,16 +751,13 @@ app.post('/api/sales/:id/payments', (req, res) => {
   if (!sale) return res.status(404).json({ error: 'Sale not found' });
   if (!canAccessLocation(req.user, sale.locationId)) return res.status(403).json({ error: 'You do not have access to this sale' });
   if (Number(sale.balanceDue || 0) <= 0) return res.status(409).json({ error: 'Sale has no outstanding balance' });
-  const session = findActiveSession(req.user.id);
-  if (!session) return res.status(409).json({ error: 'Open a cashier session before collecting an outstanding balance' });
-  if (session.locationId && session.locationId !== sale.locationId) return res.status(400).json({ error: 'Collection location must match the open cashier session location' });
   const method = paymentMethod(req.body.method);
   const amount = Number(req.body.amount);
   if (!method || method.name.toLowerCase() === 'credit' || !Number.isFinite(amount) || amount <= 0) {
     return res.status(400).json({ error: 'Choose an active collection method and enter a positive amount' });
   }
   if (amount > Number(sale.balanceDue)) return res.status(400).json({ error: 'Collection exceeds the outstanding balance' });
-  sale.payments.push({ method: method.name, amount, verificationStatus: 'manually_recorded', recordedBy: req.user.id, cashierSessionId: session.id, recordedAt: new Date().toISOString() });
+  sale.payments.push({ method: method.name, amount, verificationStatus: 'manually_recorded', recordedBy: req.user.id, recordedAt: new Date().toISOString() });
   sale.amountPaid = Number(sale.amountPaid || 0) + amount; sale.balanceDue -= amount;
   sale.paymentStatus = sale.balanceDue <= 0.01 ? 'Paid' : 'Credit outstanding';
   if (sale.balanceDue <= 0.01) sale.balanceDue = 0;
@@ -818,6 +776,10 @@ app.get('/api/orders', (req, res) => {
 app.post('/api/orders', (req, res) => {
   if (!canAccessLocation(req.user, req.body.locationId)) return res.status(403).json({ error: 'You do not have access to this business location' });
   if (!db.locations.some(l => l.id === req.body.locationId)) return res.status(400).json({ error: 'Fulfilment location not found' });
+  if (!officeLocation()) return res.status(409).json({ error: 'Office location is not configured' });
+  if (!isOfficeEmployee(req.user) || !isOfficeLocation(req.body.locationId)) {
+    return res.status(403).json({ error: 'Only employees assigned to the Office can create sales orders, and fulfilment must use Office stock' });
+  }
   if (!(req.body.items || []).length) return res.status(400).json({ error: 'At least one order item is required' });
   const source = String(req.body.source || '').trim();
   if (!source) return res.status(400).json({ error: 'Order source is required' });
@@ -830,6 +792,7 @@ app.post('/api/orders', (req, res) => {
     if (input.cartonId) {
       const carton = db.cartons.find(c => c.id === input.cartonId);
       if (!carton) return res.status(400).json({ error: 'Carton not found' });
+      if (!has24Packs(carton)) return res.status(400).json({ error: `Carton ${carton.name} must contain exactly 24 packs` });
       items.push({ cartonId: carton.id, name: carton.name, unit: 'Carton', quantity, unitPrice: Number(carton.price) });
     } else {
       const product = db.products.find(p => p.id === input.productId);
@@ -865,6 +828,7 @@ app.patch('/api/orders/:id/status', (req, res) => {
   const status = String(req.body.status || '');
   if (!orderStatuses.includes(status)) return res.status(400).json({ error: 'Invalid order status' });
   if (order.status === 'Cancelled' || order.status === 'Completed') return res.status(409).json({ error: 'This order is already closed' });
+  if (status === 'Dispatched' && !isOfficeLocation(order.locationId)) return res.status(403).json({ error: 'Customer orders must be dispatched from Office stock' });
   if (status === 'Paid' && order.payment_status !== 'Paid') return res.status(409).json({ error: 'Record full payment before marking this order paid' });
   if (status === 'Partially paid' && order.payment_status !== 'Partially paid') return res.status(409).json({ error: 'Record a partial payment before applying this status' });
   if (status === 'Confirmed' && order.reserveStock && order.reservationStatus !== 'Reserved') {
@@ -875,6 +839,7 @@ app.patch('/api/orders/:id/status', (req, res) => {
   if (status === 'Dispatched') {
     if (order.status !== 'Ready for dispatch') return res.status(409).json({ error: 'Order must be ready for dispatch first' });
     if (order.payment_status !== 'Paid') return res.status(409).json({ error: 'Order must be fully paid before dispatch' });
+    if (!isOfficeEmployee(req.user) || !isOfficeLocation(order.locationId)) return res.status(403).json({ error: 'Only Office employees can dispatch orders from Office stock' });
     const requirements = orderStockRequirements(order.items);
     if (order.reservationStatus === 'Reserved') {
       for (const [productId, quantity] of Object.entries(requirements)) {
@@ -1254,7 +1219,7 @@ app.post('/api/refunds', (req, res) => {
   if (amount > returned.refund_amount) return res.status(400).json({ error: 'Refund amount cannot exceed return refund amount' });
   const method = paymentMethod(req.body.method);
   if (!method || method.name.toLowerCase() === 'credit') return res.status(400).json({ error: 'Choose a valid refund payment method' });
-  const refund = { id: id('REF'), returnId: req.body.returnId, amount, method: method.name, reference_number: req.body.referenceNumber || '', cashierSessionId: findActiveSession(req.user.id)?.id || null, verificationStatus: 'manually_recorded', status: 'Processed', processed_at: new Date().toISOString() };
+  const refund = { id: id('REF'), returnId: req.body.returnId, amount, method: method.name, reference_number: req.body.referenceNumber || '', processedBy: req.user.id, verificationStatus: 'manually_recorded', status: 'Processed', processed_at: new Date().toISOString() };
   db.refunds.push(refund); returned.refund_status = 'Refunded'; save(); audit(req, 'REFUND_PROCESSED', returned.return_number);
   res.status(201).json(refund);
 });
@@ -1391,6 +1356,7 @@ app.get('/api/audit', (req, res) => {
     .map(entry => ({ ...entry, userName: db.users.find(user => user.id === entry.userId)?.name || '' })));
 });
 
+app.use('/api', (req, res) => res.status(404).json({ error: 'API endpoint not found' }));
 app.use((err, req, res, next) => {
   if (err instanceof multer.MulterError) {
     return res.status(400).json({ error: err.code === 'LIMIT_FILE_SIZE' ? 'File exceeds the 10 MB limit' : err.message });
