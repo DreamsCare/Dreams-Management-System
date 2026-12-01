@@ -237,7 +237,7 @@ function releaseExpiredReservations() {
 
 const app = express();
 const allowedOrigins = new Set(
-  String(process.env.CORS_ORIGINS || '')
+  String(process.env.CORS_ORIGINS || 'https://portal.dreamsanitary.com')
     .split(',')
     .map(origin => origin.trim())
     .filter(Boolean)
