@@ -178,21 +178,21 @@ function Dashboard(){
 }
 
 function Inventory(){
-  const [rows,setRows]=useState([]);const [locations,setLocations]=useState([]);const [officeLocations,setOfficeLocations]=useState([]);const [location,setLocation]=useState('');const [show,setShow]=useState(false);
+  const [rows,setRows]=useState([]);const [locations,setLocations]=useState([]);const [location,setLocation]=useState('');const [stockInLocation,setStockInLocation]=useState('');const [show,setShow]=useState(false);
   const [products,setProducts]=useState([]);const [form,setForm]=useState({productId:'',unit:'Pack',quantity:'',reference:'',notes:''});const [error,setError]=useState('');
   const user=JSON.parse(localStorage.getItem('dreams_user')||'{}');
-  const office=officeLocations[0];const canStockIn=Boolean(office&&(!user.locationId||user.locationId===office.id));
-  async function load(){const [i,l,p,o]=await Promise.all([api(location?'/inventory?locationId='+location:'/inventory'),api('/locations'),api('/products'),api('/locations?officeOnly=true')]);setRows(i);setLocations(l);setProducts(p);setOfficeLocations(o);}
+  const canStockIn=locations.length>0;
+  async function load(){const [i,l,p]=await Promise.all([api(location?'/inventory?locationId='+location:'/inventory'),api('/locations'),api('/products')]);setRows(i);setLocations(l);setProducts(p);}
   useEffect(()=>{load()},[location]);
-  async function stockIn(e){e.preventDefault();setError('');try{await api('/inventory/stock-in',{method:'POST',body:JSON.stringify({locationId:office?.id,reference:form.reference,notes:form.notes,items:[{productId:form.productId,unit:form.unit,quantity:Number(form.quantity)}]})});setShow(false);setForm({productId:'',unit:'Pack',quantity:'',reference:'',notes:''});await load();}catch(e){setError(e.message)}}
+  function openStockIn(){setStockInLocation(location||user.locationId||locations[0]?.id||'');setError('');setShow(true);}
+  async function stockIn(e){e.preventDefault();setError('');try{await api('/inventory/stock-in',{method:'POST',body:JSON.stringify({locationId:stockInLocation,reference:form.reference,notes:form.notes,items:[{productId:form.productId,unit:form.unit,quantity:Number(form.quantity)}]})});setShow(false);setForm({productId:'',unit:'Pack',quantity:'',reference:'',notes:''});await load();}catch(e){setError(e.message)}}
   return <>
-    <PageHeader title="Inventory" subtitle="Monitor pack-level stock across every location." action={<button className="primary" disabled={!canStockIn} onClick={()=>setShow(true)}><Plus size={17}/>Stock in at Office</button>}/>
-    {!canStockIn&&<div className="alert">Incoming stock can only be recorded at the Office by an Office-assigned employee.</div>}
+    <PageHeader title="Inventory" subtitle="Monitor pack-level stock across every location." action={<button className="primary" disabled={!canStockIn} onClick={openStockIn}><Plus size={17}/>Stock in</button>}/>
     <div className="toolbar"><select value={location} onChange={e=>setLocation(e.target.value)}><option value="">All locations</option>{locations.map(l=><option key={l.id} value={l.id}>{l.name}</option>)}</select><button className="secondary">Export</button></div>
     <section className="table-card"><table><thead><tr><th>Product</th><th>Location</th><th>Available</th><th>Reserved</th><th>Reorder level</th><th>Status</th></tr></thead><tbody>{rows.map(r=><tr key={r.location_id+r.product_id}><td><strong>{r.name}</strong><small>{r.code}</small></td><td>{r.location_name}</td><td>{r.quantity-r.reserved_quantity}</td><td>{r.reserved_quantity}</td><td>{r.reorder_level}</td><td><span className={'badge '+((r.quantity-r.reserved_quantity)<=r.reorder_level?'danger':'success')}>{(r.quantity-r.reserved_quantity)<=r.reorder_level?'Low':'Healthy'}</span></td></tr>)}</tbody></table>{!rows.length&&<EmptyTable/>}</section>
-    {show&&<Modal title="Record stock in at Office" onClose={()=>setShow(false)}><form className="form-grid" onSubmit={stockIn}>
+    {show&&<Modal title="Record stock in" onClose={()=>setShow(false)}><form className="form-grid" onSubmit={stockIn}>
       {error&&<div className="alert span">{error}</div>}
-      <label>Location<input value={office?.name||'Office location not configured'} disabled/></label>
+      <label>Receiving location<select required value={stockInLocation} onChange={e=>setStockInLocation(e.target.value)}><option value="">Select location</option>{locations.map(l=><option key={l.id} value={l.id}>{l.name}</option>)}</select></label>
       <label>Product<select value={form.productId} onChange={e=>setForm({...form,productId:e.target.value})} required><option value="">Select product</option>{products.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
       <label>Unit<select value={form.unit} onChange={e=>setForm({...form,unit:e.target.value})}><option value="Pack">Pack</option><option value="Carton">Carton (24 packs)</option></select></label>
       <label>{form.unit==='Pack'?'Pack quantity':'Carton quantity'}<input type="number" min="1" step="1" value={form.quantity} onChange={e=>setForm({...form,quantity:e.target.value})} required/></label>

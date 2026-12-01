@@ -488,7 +488,6 @@ app.get('/api/inventory', (req, res) => {
 app.post('/api/inventory/stock-in', (req, res) => {
   const reference = ref('STK');
   if (!canAccessLocation(req.user, req.body.locationId)) return res.status(403).json({ error: 'You do not have access to this business location' });
-  if (!isOfficeLocation(req.body.locationId)) return res.status(403).json({ error: 'Incoming stock must first be recorded at the Office' });
   if (!db.locations.find(l => l.id === req.body.locationId)) {
     return res.status(400).json({ error: 'Location not found' });
   }
