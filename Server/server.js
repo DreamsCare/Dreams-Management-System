@@ -150,10 +150,11 @@ const orderStatuses = ['New', 'Pending confirmation', 'Confirmed', 'Awaiting pay
 const canAuthorizeCredit = user => hasPermission(user, 'sales.credit');
 const canManageSettings = user => hasPermission(user, 'settings.manage');
 const canManageAccounts = user => ['System Administrator', 'Managing Director'].includes(user.role);
-const canAccessLocation = (user, locationId) => !user.locationId || user.locationId === locationId;
+const isSystemAdministrator = user => user.role === 'System Administrator';
+const canAccessLocation = (user, locationId) => isSystemAdministrator(user) || !user.locationId || user.locationId === locationId;
 const officeLocation = () => db.locations.find(location => String(location.code || '').toUpperCase() === 'OFF')
   || db.locations.find(location => String(location.name || '').trim().toLowerCase() === 'office');
-const isOfficeEmployee = user => Boolean(officeLocation() && user.locationId === officeLocation().id);
+const isOfficeEmployee = user => isSystemAdministrator(user) || Boolean(officeLocation() && user.locationId === officeLocation().id);
 const isOfficeLocation = locationId => Boolean(officeLocation() && locationId === officeLocation().id);
 const locationScope = user => rows => rows.filter(row => canAccessLocation(user, row.locationId || row.location_id));
 const has24Packs = carton => Array.isArray(carton?.items)
