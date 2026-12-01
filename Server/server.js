@@ -61,6 +61,16 @@ function seed() {
   };
 }
 
+function defaultPaymentMethods() {
+  return [
+    { id: 'PAY-CASH', name: 'Cash', active: true },
+    { id: 'PAY-MPESA', name: 'M-Pesa', active: true },
+    { id: 'PAY-BANK', name: 'Bank transfer', active: true },
+    { id: 'PAY-CARD', name: 'Card', active: true },
+    { id: 'PAY-CREDIT', name: 'Credit', active: true }
+  ];
+}
+
 let db = fs.existsSync(dataFile) ? JSON.parse(fs.readFileSync(dataFile, 'utf8')) : seed();
 if (!Array.isArray(db.paymentMethods)) db.paymentMethods = [];
 for (const key of ['rolePermissions', 'events', 'announcements', 'tasks', 'locations', 'products', 'cartons', 'users']) {
@@ -71,15 +81,7 @@ for (const user of db.users) {
   if (!Number.isInteger(user.tokenVersion)) user.tokenVersion = 0;
 }
 if (db.reservationExpiryHours === undefined) db.reservationExpiryHours = 24;
-if (!db.paymentMethods.length) {
-  db.paymentMethods.push(
-    { id: 'PAY-CASH', name: 'Cash', active: true },
-    { id: 'PAY-MPESA', name: 'M-Pesa', active: true },
-    { id: 'PAY-BANK', name: 'Bank transfer', active: true },
-    { id: 'PAY-CARD', name: 'Card', active: true },
-    { id: 'PAY-CREDIT', name: 'Credit', active: true }
-  );
-}
+if (!db.paymentMethods.length) db.paymentMethods.push(...defaultPaymentMethods());
 function save() { fs.writeFileSync(dataFile, JSON.stringify(db, null, 2)); }
 function id(prefix) { return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`; }
 function ref(prefix) {
@@ -310,6 +312,35 @@ app.use('/api', (req, res, next) => {
     return res.status(403).json({ error: 'You do not have permission to access this area' });
   }
   next();
+});
+app.post('/api/admin/reset-data', (req, res) => {
+  if (req.user.role !== 'System Administrator') return res.status(403).json({ error: 'Only a System Administrator can reset system data' });
+  if (req.body.confirmation !== 'DELETE ALL DATA') return res.status(400).json({ error: 'Explicit reset confirmation is required' });
+
+  const administrators = db.users.filter(user => user.role === 'System Administrator');
+  if (!administrators.some(user => user.id === req.user.id && user.active !== false)) {
+    return res.status(403).json({ error: 'Active System Administrator account not found' });
+  }
+
+  const reset = seed();
+  for (const key of Object.keys(reset)) {
+    if (Array.isArray(reset[key]) && key !== 'users') reset[key] = [];
+  }
+  for (const key of Object.keys(db)) {
+    if (Array.isArray(db[key]) && key !== 'users') reset[key] = [];
+  }
+  reset.users = administrators.map(user => ({ ...user, locationId: '' }));
+  reset.paymentMethods = defaultPaymentMethods();
+  reset.reservationExpiryHours = 24;
+  reset.companyProfile = { name: '', phone: '', email: '', address: '' };
+  db = reset;
+  save();
+
+  for (const entry of fs.readdirSync(uploadDir, { withFileTypes: true })) {
+    if (entry.isFile()) fs.unlinkSync(path.join(uploadDir, entry.name));
+  }
+  audit(req, 'SYSTEM_DATA_RESET', 'system-data-reset', { preservedAdministratorCount: administrators.length });
+  res.json({ message: 'System data was cleared; administrator login was preserved.' });
 });
 const userResponse = (user, currentUser) => {
   const safeUser = { ...user };
