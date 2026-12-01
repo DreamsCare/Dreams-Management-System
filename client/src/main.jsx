@@ -11,8 +11,7 @@ import {
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import './styles.css';
 
-const API_ORIGIN = import.meta.env.VITE_API_URL || (import.meta.env.PROD ? 'https://dreams-management-system.onrender.com' : '');
-const API = `${API_ORIGIN.replace(/\/+$/, '')}/api`;
+const API = '/api';
 const BRAND_LOGO = import.meta.env.DEV ? '/public/logo-gold-ohne-text.png' : '/logo-gold-ohne-text.png';
 const getToken = () => localStorage.getItem('dreams_token');
 async function api(path, options = {}) {
