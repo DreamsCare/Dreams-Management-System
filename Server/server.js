@@ -27,33 +27,10 @@ function seed() {
   const passwordHash = bcrypt.hashSync('Admin@123', 10);
   return {
     users: [{ id: 'USR-1', name: 'System Administrator', email: 'admin@dreams.co.ke', personalEmail: 'admin@dreams.co.ke', passwordHash, role: 'System Administrator', locationId: '', active: true }],
-    locations: [
-      { id: 'LOC-1', code: 'MWH', name: 'Main Warehouse' },
-      { id: 'LOC-2', code: 'OFF', name: 'Office' },
-      { id: 'LOC-3', code: 'SWH', name: 'Second Warehouse' }
-    ],
-    products: [
-      { id: 'PROD-1', code: 'DR-SM-001', name: 'Dreams S/M', size: 'S/M', retail_price: 750, wholesale_price: 720, reorder_level: 24 },
-      { id: 'PROD-2', code: 'DR-ML-001', name: 'Dreams M/L', size: 'M/L', retail_price: 800, wholesale_price: 770, reorder_level: 24 },
-      { id: 'PROD-3', code: 'DR-LXL-001', name: 'Dreams L/XL', size: 'L/XL', retail_price: 800, wholesale_price: 770, reorder_level: 24 }
-    ],
-    cartons: [
-      { id: 'CART-1', code: 'CART-SM', name: 'S/M Carton', price: 17280, items: [{ productId: 'PROD-1', quantity: 24 }] },
-      { id: 'CART-2', code: 'CART-ML', name: 'M/L Carton', price: 18480, items: [{ productId: 'PROD-2', quantity: 24 }] },
-      { id: 'CART-3', code: 'CART-LXL', name: 'L/XL Carton', price: 18480, items: [{ productId: 'PROD-3', quantity: 24 }] },
-      { id: 'CART-4', code: 'CART-MIX', name: 'Assorted Carton', price: 18080, items: [{ productId: 'PROD-1', quantity: 8 }, { productId: 'PROD-2', quantity: 8 }, { productId: 'PROD-3', quantity: 8 }] }
-    ],
-    inventory: [
-      { location_id: 'LOC-1', product_id: 'PROD-1', quantity: 240, reserved_quantity: 0, reorder_level: 24 },
-      { location_id: 'LOC-1', product_id: 'PROD-2', quantity: 216, reserved_quantity: 0, reorder_level: 24 },
-      { location_id: 'LOC-1', product_id: 'PROD-3', quantity: 192, reserved_quantity: 0, reorder_level: 24 },
-      { location_id: 'LOC-2', product_id: 'PROD-1', quantity: 48, reserved_quantity: 0, reorder_level: 24 },
-      { location_id: 'LOC-2', product_id: 'PROD-2', quantity: 72, reserved_quantity: 0, reorder_level: 24 },
-      { location_id: 'LOC-2', product_id: 'PROD-3', quantity: 36, reserved_quantity: 0, reorder_level: 24 },
-      { location_id: 'LOC-3', product_id: 'PROD-1', quantity: 96, reserved_quantity: 0, reorder_level: 24 },
-      { location_id: 'LOC-3', product_id: 'PROD-2', quantity: 120, reserved_quantity: 0, reorder_level: 24 },
-      { location_id: 'LOC-3', product_id: 'PROD-3', quantity: 72, reserved_quantity: 0, reorder_level: 24 }
-    ],
+    locations: [],
+    products: [],
+    cartons: [],
+    inventory: [],
     customers: [], sales: [], transfers: [], orders: [], expenses: [], tasks: [], events: [], announcements: [],
     documents: [], stockAdjustments: [], stocktaking: [], returns: [], refunds: [], attendance: [], leave: [],
     priceHistory: [], customerPricing: [], projects: [], rolePermissions: [],
