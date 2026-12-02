@@ -41,9 +41,13 @@ try {
     }
   }
   for (const x of db.inventory || []) {
-    await insert(`INSERT INTO inventory (location_id,product_id,quantity,reserved_quantity,reorder_level)
-      VALUES ($1,$2,$3,$4,$5) ON CONFLICT (location_id,product_id) DO UPDATE SET quantity=EXCLUDED.quantity,reserved_quantity=EXCLUDED.reserved_quantity,reorder_level=EXCLUDED.reorder_level`,
-      [x.location_id, x.product_id, x.quantity, x.reserved_quantity || 0, x.reorder_level || 0]);
+    const cartonQuantity = Number(x.carton_quantity || 0);
+    const loosePackQuantity = Number(x.loose_pack_quantity ?? Math.max(0, Number(x.quantity || 0) - cartonQuantity * 24));
+    const reservedCartons = Number(x.reserved_cartons || 0);
+    const reservedPacks = Number(x.reserved_packs ?? Math.max(0, Number(x.reserved_quantity || 0) - reservedCartons * 24));
+    await insert(`INSERT INTO inventory (location_id,product_id,quantity,reserved_quantity,carton_quantity,loose_pack_quantity,reserved_cartons,reserved_packs,reorder_level)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (location_id,product_id) DO UPDATE SET quantity=EXCLUDED.quantity,reserved_quantity=EXCLUDED.reserved_quantity,carton_quantity=EXCLUDED.carton_quantity,loose_pack_quantity=EXCLUDED.loose_pack_quantity,reserved_cartons=EXCLUDED.reserved_cartons,reserved_packs=EXCLUDED.reserved_packs,reorder_level=EXCLUDED.reorder_level`,
+      [x.location_id, x.product_id, x.quantity, x.reserved_quantity || 0, cartonQuantity, loosePackQuantity, reservedCartons, reservedPacks, x.reorder_level || 0]);
   }
   for (const x of db.customers || []) {
     await insert(`INSERT INTO customers (id,name,phone,email,address,credit_limit) VALUES ($1,$2,$3,$4,$5,$6)

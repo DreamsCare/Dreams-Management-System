@@ -8,11 +8,21 @@ import { randomBytes } from 'node:crypto';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import pg from 'pg';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const dataFile = process.env.DREAMS_DATA_FILE || path.join(__dirname, 'data.json');
 const uploadDir = path.resolve(__dirname, '..', 'uploads');
 const distDir = path.resolve(__dirname, '..', 'dist');
+const { Pool } = pg;
+const hostedDeployment = process.env.NODE_ENV === 'production' || process.env.RENDER === 'true' || Boolean(process.env.RENDER_SERVICE_ID);
+if (hostedDeployment && !process.env.DATABASE_URL) {
+  throw new Error('DATABASE_URL is required in production so business data is stored durably.');
+}
+const database = process.env.DATABASE_URL
+  ? new Pool({ connectionString: process.env.DATABASE_URL, connectionTimeoutMillis: 10000 })
+  : null;
+database?.on('error', error => console.error('Database pool error:', error));
 fs.mkdirSync(uploadDir, { recursive: true });
 const upload = multer({
   dest: uploadDir,
@@ -49,8 +59,31 @@ function defaultPaymentMethods() {
 }
 
 let db = fs.existsSync(dataFile) ? JSON.parse(fs.readFileSync(dataFile, 'utf8')) : seed();
+if (database) {
+  await database.query(`CREATE TABLE IF NOT EXISTS dreams_runtime_state (
+    id SMALLINT PRIMARY KEY CHECK (id = 1),
+    state JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`);
+  await database.query(`CREATE TABLE IF NOT EXISTS dreams_runtime_files (
+    filename TEXT PRIMARY KEY,
+    content BYTEA NOT NULL,
+    content_type TEXT NOT NULL,
+    original_name TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`);
+  let stored = await database.query('SELECT state FROM dreams_runtime_state WHERE id = 1');
+  if (!stored.rowCount) {
+    await database.query(
+      'INSERT INTO dreams_runtime_state (id, state) VALUES (1, $1::jsonb) ON CONFLICT (id) DO NOTHING',
+      [JSON.stringify(db)]
+    );
+    stored = await database.query('SELECT state FROM dreams_runtime_state WHERE id = 1');
+  }
+  db = stored.rows[0].state;
+}
 if (!Array.isArray(db.paymentMethods)) db.paymentMethods = [];
-for (const key of ['rolePermissions', 'events', 'announcements', 'tasks', 'locations', 'products', 'cartons', 'users']) {
+for (const key of ['rolePermissions', 'events', 'announcements', 'tasks', 'locations', 'products', 'cartons', 'users', 'documents']) {
   if (!Array.isArray(db[key])) db[key] = [];
 }
 for (const user of db.users) {
@@ -59,7 +92,122 @@ for (const user of db.users) {
 }
 if (db.reservationExpiryHours === undefined) db.reservationExpiryHours = 24;
 if (!db.paymentMethods.length) db.paymentMethods.push(...defaultPaymentMethods());
-function save() { fs.writeFileSync(dataFile, JSON.stringify(db, null, 2)); }
+let saveQueue = Promise.resolve();
+let latestSave = saveQueue;
+function save() {
+  const snapshot = JSON.stringify(db);
+  if (database) {
+    const write = saveQueue.catch(() => {}).then(() => database.query(
+      `INSERT INTO dreams_runtime_state (id, state, updated_at) VALUES (1, $1::jsonb, NOW())
+       ON CONFLICT (id) DO UPDATE SET state = EXCLUDED.state, updated_at = EXCLUDED.updated_at`,
+      [snapshot]
+    ));
+    saveQueue = write;
+    latestSave = write;
+  } else {
+    try {
+      fs.writeFileSync(dataFile, JSON.stringify(JSON.parse(snapshot), null, 2));
+      latestSave = Promise.resolve();
+    } catch (error) {
+      latestSave = Promise.reject(error);
+    }
+    saveQueue = latestSave;
+  }
+  latestSave.catch(error => console.error('Failed to persist business data:', error));
+  return latestSave;
+}
+const PACKS_PER_CARTON = 24;
+function syncInventory(row) {
+  row.carton_quantity = Number(row.carton_quantity || 0);
+  row.loose_pack_quantity = Number(row.loose_pack_quantity || 0);
+  row.reserved_cartons = Number(row.reserved_cartons || 0);
+  row.reserved_packs = Number(row.reserved_packs || 0);
+  row.quantity = row.carton_quantity * PACKS_PER_CARTON + row.loose_pack_quantity;
+  row.reserved_quantity = row.reserved_cartons * PACKS_PER_CARTON + row.reserved_packs;
+  return row;
+}
+for (const row of db.inventory || []) {
+  if (row.carton_quantity === undefined && row.loose_pack_quantity === undefined) {
+    row.carton_quantity = 0;
+    row.loose_pack_quantity = Number(row.quantity || 0);
+    const legacyReserved = Number(row.reserved_quantity || 0);
+    row.reserved_packs = Math.min(row.loose_pack_quantity, legacyReserved);
+    row.reserved_cartons = Math.ceil(Math.max(0, legacyReserved - row.reserved_packs) / PACKS_PER_CARTON);
+  }
+  syncInventory(row);
+}
+if (database && Array.isArray(db.documents)) {
+  let migratedDocuments = false;
+  for (const document of db.documents) {
+    if (document.storage === 'database' || !document.filename) continue;
+    const filePath = path.join(uploadDir, path.basename(document.filename));
+    if (fs.existsSync(filePath)) {
+      const content = await fs.promises.readFile(filePath);
+      await database.query(
+        'INSERT INTO dreams_runtime_files (filename, content, content_type, original_name) VALUES ($1, $2, $3, $4) ON CONFLICT (filename) DO NOTHING',
+        [document.filename, content, document.mimetype || 'application/octet-stream', document.originalName || document.filename]
+      );
+      document.storage = 'database';
+      migratedDocuments = true;
+    } else {
+      const storedFile = await database.query('SELECT 1 FROM dreams_runtime_files WHERE filename = $1', [document.filename]);
+      if (storedFile.rowCount) {
+        document.storage = 'database';
+        migratedDocuments = true;
+      }
+    }
+  }
+  if (migratedDocuments) {
+    await database.query('UPDATE dreams_runtime_state SET state = $1::jsonb, updated_at = NOW() WHERE id = 1', [JSON.stringify(db)]);
+  }
+}
+function inventoryRow(locationId, productId) {
+  return db.inventory.find(row => row.location_id === locationId && row.product_id === productId);
+}
+function newInventoryRow(locationId, productId) {
+  const row = {
+    location_id: locationId, product_id: productId, quantity: 0, reserved_quantity: 0,
+    carton_quantity: 0, loose_pack_quantity: 0, reserved_cartons: 0, reserved_packs: 0,
+    reorder_level: db.products.find(product => product.id === productId)?.reorder_level || 0
+  };
+  db.inventory.push(row);
+  return row;
+}
+function canConsumeStock(row, demand) {
+  if (!row) return false;
+  syncInventory(row);
+  const cartons = Number(demand.cartons || 0);
+  const packs = Number(demand.packs || 0);
+  const availableCartons = row.carton_quantity - row.reserved_cartons;
+  const availablePacks = row.loose_pack_quantity - row.reserved_packs;
+  return cartons <= availableCartons
+    && packs <= availablePacks + (availableCartons - cartons) * PACKS_PER_CARTON;
+}
+function consumeStock(row, demand) {
+  if (!canConsumeStock(row, demand)) throw new Error('Insufficient stock in the required unit');
+  const cartons = Number(demand.cartons || 0);
+  let packs = Number(demand.packs || 0);
+  row.carton_quantity -= cartons;
+  const looseAvailable = row.loose_pack_quantity - row.reserved_packs;
+  const cartonsToOpen = Math.ceil(Math.max(0, packs - looseAvailable) / PACKS_PER_CARTON);
+  row.carton_quantity -= cartonsToOpen;
+  row.loose_pack_quantity += cartonsToOpen * PACKS_PER_CARTON;
+  row.loose_pack_quantity -= packs;
+  syncInventory(row);
+}
+function addStock(row, addition) {
+  row.carton_quantity += Number(addition.cartons || 0);
+  row.loose_pack_quantity += Number(addition.packs || 0);
+  syncInventory(row);
+}
+function setStockTotal(row, total) {
+  syncInventory(row);
+  if (!Number.isInteger(total) || total < row.reserved_quantity) return false;
+  row.carton_quantity = Math.min(row.carton_quantity, Math.floor(total / PACKS_PER_CARTON));
+  row.loose_pack_quantity = total - row.carton_quantity * PACKS_PER_CARTON;
+  syncInventory(row);
+  return true;
+}
 function id(prefix) { return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`; }
 function ref(prefix) {
   const year = new Date().getFullYear();
@@ -138,6 +286,7 @@ const isOfficeLocation = locationId => Boolean(officeLocation() && locationId ==
 const locationScope = user => rows => rows.filter(row => canAccessLocation(user, row.locationId || row.location_id));
 const has24Packs = carton => Array.isArray(carton?.items)
   && carton.items.reduce((sum, item) => sum + Number(item.quantity || 0), 0) === 24;
+const isProductCarton = carton => has24Packs(carton) && carton.items.length === 1 && Number(carton.items[0].quantity) === PACKS_PER_CARTON;
 function paymentMethod(name) {
   return db.paymentMethods.find(m => m.active && m.name.toLowerCase() === String(name || '').trim().toLowerCase());
 }
@@ -150,9 +299,19 @@ function orderStockRequirements(items) {
     if (item.cartonId) {
       const carton = db.cartons.find(c => c.id === item.cartonId);
       if (!carton) throw new Error('Carton not found');
-      for (const component of carton.items) needed[component.productId] = (needed[component.productId] || 0) + Number(component.quantity) * Number(item.quantity);
+      if (carton.items.length === 1 && Number(carton.items[0].quantity) === PACKS_PER_CARTON) {
+        const productId = carton.items[0].productId;
+        needed[productId] ||= { packs: 0, cartons: 0 };
+        needed[productId].cartons += Number(item.quantity);
+      } else {
+        for (const component of carton.items) {
+          needed[component.productId] ||= { packs: 0, cartons: 0 };
+          needed[component.productId].packs += Number(component.quantity) * Number(item.quantity);
+        }
+      }
     } else {
-      needed[item.productId] = (needed[item.productId] || 0) + Number(item.quantity);
+      needed[item.productId] ||= { packs: 0, cartons: 0 };
+      needed[item.productId].packs += Number(item.quantity);
     }
   }
   return needed;
@@ -160,18 +319,85 @@ function orderStockRequirements(items) {
 function changeOrderReservation(order, release = false) {
   const requirements = orderStockRequirements(order.items || []);
   if (!release) {
-    for (const [productId, quantity] of Object.entries(requirements)) {
-      if (available(order.locationId, productId) < quantity) throw new Error(`Insufficient stock for ${db.products.find(p => p.id === productId)?.name || productId}`);
+    const plan = {};
+    for (const [productId, demand] of Object.entries(requirements)) {
+      const row = inventoryRow(order.locationId, productId);
+      if (!row) throw new Error(`Insufficient stock for ${db.products.find(p => p.id === productId)?.name || productId}`);
+      syncInventory(row);
+      const freePacks = row.loose_pack_quantity - row.reserved_packs;
+      const packs = Math.min(demand.packs, freePacks);
+      const cartonsForPacks = Math.ceil(Math.max(0, demand.packs - packs) / PACKS_PER_CARTON);
+      const cartons = demand.cartons + cartonsForPacks;
+      if (cartons > row.carton_quantity - row.reserved_cartons) throw new Error(`Insufficient stock for ${db.products.find(p => p.id === productId)?.name || productId}`);
+      plan[productId] = { packs, cartons, cartonsForPacks, directCartons: demand.cartons };
     }
-    for (const [productId, quantity] of Object.entries(requirements)) {
-      const row = db.inventory.find(r => r.location_id === order.locationId && r.product_id === productId);
-      row.reserved_quantity += quantity;
+    order.reservedStockBreakdown = plan;
+    for (const [productId, reserved] of Object.entries(plan)) {
+      const row = inventoryRow(order.locationId, productId);
+      row.reserved_packs += reserved.packs;
+      row.reserved_cartons += reserved.cartons;
+      syncInventory(row);
     }
   } else {
-    for (const [productId, quantity] of Object.entries(requirements)) {
-      const row = db.inventory.find(r => r.location_id === order.locationId && r.product_id === productId);
-      if (row) row.reserved_quantity = Math.max(0, row.reserved_quantity - quantity);
+    for (const [productId, demand] of Object.entries(requirements)) {
+      const row = inventoryRow(order.locationId, productId);
+      if (!row) continue;
+      const reserved = order.reservedStockBreakdown?.[productId];
+      if (reserved) {
+        row.reserved_packs = Math.max(0, row.reserved_packs - reserved.packs);
+        row.reserved_cartons = Math.max(0, row.reserved_cartons - reserved.cartons);
+      } else {
+        const packs = Math.min(demand.packs, row.reserved_packs);
+        row.reserved_packs -= packs;
+        const cartons = demand.cartons + Math.ceil(Math.max(0, demand.packs - packs) / PACKS_PER_CARTON);
+        row.reserved_cartons = Math.max(0, row.reserved_cartons - cartons);
+      }
+      syncInventory(row);
     }
+    delete order.reservedStockBreakdown;
+  }
+}
+function fulfillOrderStock(order) {
+  const requirements = orderStockRequirements(order.items || []);
+  const reserved = order.reservationStatus === 'Reserved';
+  const plans = {};
+  for (const [productId, demand] of Object.entries(requirements)) {
+    const row = inventoryRow(order.locationId, productId);
+    if (!row) throw new Error(`Insufficient stock for ${db.products.find(p => p.id === productId)?.name || productId}`);
+    syncInventory(row);
+    if (!reserved && !canConsumeStock(row, demand)) throw new Error(`Insufficient stock for ${db.products.find(p => p.id === productId)?.name || productId}`);
+    let allocation = order.reservedStockBreakdown?.[productId];
+    if (reserved && !allocation) {
+      const packs = Math.min(demand.packs, row.reserved_packs);
+      const cartonsForPacks = Math.ceil(Math.max(0, demand.packs - packs) / PACKS_PER_CARTON);
+      allocation = {
+        packs, directCartons: demand.cartons, cartonsForPacks,
+        cartons: demand.cartons + cartonsForPacks
+      };
+    }
+    if (reserved && (allocation.directCartons < demand.cartons || allocation.packs + allocation.cartonsForPacks * PACKS_PER_CARTON < demand.packs || allocation.cartons > row.reserved_cartons || allocation.cartons > row.carton_quantity)) {
+      throw new Error('Reserved stock is no longer available');
+    }
+    plans[productId] = { row, demand, allocation };
+  }
+  for (const { row, demand, allocation } of Object.values(plans)) {
+    if (!reserved) {
+      consumeStock(row, demand);
+      continue;
+    }
+    row.carton_quantity -= allocation.directCartons;
+    row.reserved_cartons -= allocation.directCartons;
+    const packsFromLoose = Math.min(demand.packs, allocation.packs);
+    row.loose_pack_quantity -= packsFromLoose;
+    row.reserved_packs -= packsFromLoose;
+    const remainingPacks = demand.packs - packsFromLoose;
+    const cartonsToOpen = Math.ceil(remainingPacks / PACKS_PER_CARTON);
+    row.carton_quantity -= cartonsToOpen;
+    row.reserved_cartons -= cartonsToOpen;
+    row.loose_pack_quantity += cartonsToOpen * PACKS_PER_CARTON - remainingPacks;
+    row.reserved_cartons = Math.max(0, row.reserved_cartons);
+    row.reserved_packs = Math.max(0, row.reserved_packs);
+    syncInventory(row);
   }
 }
 function releaseExpiredReservations() {
@@ -210,6 +436,35 @@ app.use((req, res, next) => {
   next();
 });
 app.use(express.json({ limit: '10mb' }));
+app.use((req, res, next) => {
+  if (!req.path.startsWith('/api/')) return next();
+  const originalEnd = res.end;
+  let endPromise;
+  res.end = function (...args) {
+    if (endPromise) return endPromise;
+    if (req.user && !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+      const location = req.body?.locationId || req.body?.fromLocationId || req.body?.toLocationId || req.query?.locationId || req.user.locationId || null;
+      db.audit.push({
+        id: id('ACT'), userId: req.user.id, type: 'API_ACTIVITY',
+        reference: `${req.method} ${req.path}`,
+        details: { method: req.method, path: req.path, statusCode: res.statusCode },
+        location, createdAt: new Date().toISOString()
+      });
+      save();
+    }
+    endPromise = Promise.resolve(latestSave).then(() => originalEnd.apply(res, args)).catch(error => {
+      console.error('Request could not be completed because persistence failed:', error);
+      if (res.headersSent) return originalEnd.apply(res, args);
+      res.statusCode = 503;
+      res.removeHeader('Content-Length');
+      res.removeHeader('ETag');
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      return originalEnd.call(res, JSON.stringify({ error: 'The system could not confirm this save. Check whether the change was recorded before retrying.' }));
+    });
+    return endPromise;
+  };
+  next();
+});
 const jwtSecret = process.env.JWT_SECRET || (process.env.NODE_ENV === 'production' ? '' : randomBytes(32).toString('hex'));
 if (!jwtSecret) throw new Error('JWT_SECRET is required in production.');
 
@@ -234,22 +489,6 @@ app.use('/api', (req, res, next) => {
     req.user = { id: currentUser.id, role: currentUser.role, locationId: currentUser.locationId || '' };
   } catch { return res.status(401).json({ error: 'Session expired' }); }
   releaseExpiredReservations();
-  next();
-});
-app.use('/api', (req, res, next) => {
-  const user = req.user;
-  if (user) {
-    res.on('finish', () => {
-      const location = req.body?.locationId || req.body?.fromLocationId || req.body?.toLocationId || req.query?.locationId || user.locationId || null;
-      db.audit.push({
-        id: id('ACT'), userId: user.id, type: 'API_ACTIVITY',
-        reference: `${req.method} ${req.path}`,
-        details: { method: req.method, path: req.path, statusCode: res.statusCode },
-        location, createdAt: new Date().toISOString()
-      });
-      save();
-    });
-  }
   next();
 });
 app.get('/api/me/permissions', (req, res) => res.json(permissionCatalog.filter(permission => hasPermission(req.user, permission))));
@@ -290,7 +529,7 @@ app.use('/api', (req, res, next) => {
   }
   next();
 });
-app.post('/api/admin/reset-data', (req, res) => {
+app.post('/api/admin/reset-data', async (req, res, next) => {
   if (req.user.role !== 'System Administrator') return res.status(403).json({ error: 'Only a System Administrator can reset system data' });
   if (req.body.confirmation !== 'DELETE ALL DATA') return res.status(400).json({ error: 'Explicit reset confirmation is required' });
 
@@ -313,8 +552,13 @@ app.post('/api/admin/reset-data', (req, res) => {
   db = reset;
   save();
 
-  for (const entry of fs.readdirSync(uploadDir, { withFileTypes: true })) {
-    if (entry.isFile()) fs.unlinkSync(path.join(uploadDir, entry.name));
+  try {
+    if (database) await database.query('DELETE FROM dreams_runtime_files');
+    for (const entry of fs.readdirSync(uploadDir, { withFileTypes: true })) {
+      if (entry.isFile()) fs.unlinkSync(path.join(uploadDir, entry.name));
+    }
+  } catch (error) {
+    return next(error);
   }
   audit(req, 'SYSTEM_DATA_RESET', 'system-data-reset', { preservedAdministratorCount: administrators.length });
   res.json({ message: 'System data was cleared; administrator login was preserved.' });
@@ -454,7 +698,7 @@ app.post('/api/cartons', (req, res) => {
   if (!code || !name || !Number.isFinite(price) || price < 0 || !items.length) return res.status(400).json({ error: 'Code, name, a valid price and at least one product are required' });
   if (db.cartons.some(carton => carton.code.toLowerCase() === code.toLowerCase())) return res.status(409).json({ error: 'A carton with this code already exists' });
   if (items.some(item => !db.products.some(product => product.id === item.productId) || !Number.isInteger(item.quantity) || item.quantity < 1)) return res.status(400).json({ error: 'Carton products and quantities must be valid' });
-  if (items.reduce((sum, item) => sum + item.quantity, 0) !== 24) return res.status(400).json({ error: 'A carton must contain exactly 24 packs' });
+  if (items.length !== 1 || items[0].quantity !== PACKS_PER_CARTON) return res.status(400).json({ error: 'A carton must contain 24 packs of one product so carton stock can be tracked separately' });
   const carton = { id: id('CART'), code, name, price, items };
   db.cartons.push(carton); save(); audit(req, 'CARTON_CREATED', carton.code);
   res.status(201).json(carton);
@@ -470,7 +714,7 @@ app.patch('/api/cartons/:id', (req, res) => {
   if (!code || !name || !Number.isFinite(price) || price < 0 || !items.length) return res.status(400).json({ error: 'Code, name, a valid price and at least one product are required' });
   if (db.cartons.some(entry => entry.id !== carton.id && entry.code.toLowerCase() === code.toLowerCase())) return res.status(409).json({ error: 'A carton with this code already exists' });
   if (items.some(item => !db.products.some(product => product.id === item.productId) || !Number.isInteger(item.quantity) || item.quantity < 1)) return res.status(400).json({ error: 'Carton products and quantities must be valid' });
-  if (items.reduce((sum, item) => sum + item.quantity, 0) !== 24) return res.status(400).json({ error: 'A carton must contain exactly 24 packs' });
+  if (items.length !== 1 || items[0].quantity !== PACKS_PER_CARTON) return res.status(400).json({ error: 'A carton must contain 24 packs of one product so carton stock can be tracked separately' });
   Object.assign(carton, { code, name, price, items });
   save(); audit(req, 'CARTON_UPDATED', carton.code);
   res.json(carton);
@@ -505,17 +749,26 @@ app.post('/api/inventory/stock-in', (req, res) => {
   const normalizedItems = [];
   for (const item of incomingItems) {
     if (!item || typeof item !== 'object') return res.status(400).json({ error: 'Invalid stock-in item' });
-    const enteredQuantity = Number(item.quantity);
-    const unit = String(item.unit || 'Pack').toLowerCase();
-    if (!db.products.find(p => p.id === item.productId) || !Number.isInteger(enteredQuantity) || enteredQuantity <= 0 || !['pack', 'carton'].includes(unit)) {
+    let cartons;
+    let packs;
+    if (item.cartons !== undefined || item.packs !== undefined) {
+      cartons = Number(item.cartons || 0);
+      packs = Number(item.packs || 0);
+    } else {
+      const quantity = Number(item.quantity);
+      const unit = String(item.unit || 'Pack').toLowerCase();
+      if (!Number.isInteger(quantity) || quantity <= 0 || !['pack', 'carton'].includes(unit)) return res.status(400).json({ error: 'Invalid stock-in item' });
+      cartons = unit === 'carton' ? quantity : 0;
+      packs = unit === 'pack' ? quantity : 0;
+    }
+    if (!db.products.find(p => p.id === item.productId) || !Number.isInteger(cartons) || cartons < 0 || !Number.isInteger(packs) || packs < 0 || cartons + packs === 0) {
       return res.status(400).json({ error: 'Invalid stock-in item' });
     }
-    normalizedItems.push({ productId: item.productId, quantity: enteredQuantity * (unit === 'carton' ? 24 : 1) });
+    normalizedItems.push({ productId: item.productId, cartons, packs });
   }
   for (const item of normalizedItems) {
-    const row = db.inventory.find(r => r.location_id === req.body.locationId && r.product_id === item.productId);
-    if (row) row.quantity += item.quantity;
-    else db.inventory.push({ location_id: req.body.locationId, product_id: item.productId, quantity: item.quantity, reserved_quantity: 0, reorder_level: db.products.find(p => p.id === item.productId)?.reorder_level || 0 });
+    const row = inventoryRow(req.body.locationId, item.productId) || newInventoryRow(req.body.locationId, item.productId);
+    addStock(row, item);
   }
   audit(req, 'STOCK_IN', reference, req.body); res.status(201).json({ reference });
 });
@@ -544,17 +797,25 @@ app.post('/api/transfers', (req, res) => {
     if (!db.products.find(p => p.id === item.productId) || !Number.isInteger(quantity) || quantity <= 0 || !['pack', 'carton'].includes(unit)) {
       return res.status(400).json({ error: 'Invalid transfer item' });
     }
-    items.push({ productId: item.productId, unit: unit === 'carton' ? 'Carton' : 'Pack', unitQuantity: quantity, quantity: quantity * (unit === 'carton' ? 24 : 1) });
+    items.push({
+      productId: item.productId, unit: unit === 'carton' ? 'Carton' : 'Pack', unitQuantity: quantity,
+      cartonQuantity: unit === 'carton' ? quantity : 0, packQuantity: unit === 'pack' ? quantity : 0,
+      quantity: quantity * (unit === 'carton' ? PACKS_PER_CARTON : 1)
+    });
   }
-  const transferQuantities = {};
-  for (const item of items) transferQuantities[item.productId] = (transferQuantities[item.productId] || 0) + item.quantity;
-  for (const [productId, quantity] of Object.entries(transferQuantities)) {
-    if (available(req.body.fromLocationId, productId) < quantity) {
+  const transferDemands = {};
+  for (const item of items) {
+    transferDemands[item.productId] ||= { cartons: 0, packs: 0 };
+    transferDemands[item.productId].cartons += item.cartonQuantity;
+    transferDemands[item.productId].packs += item.packQuantity;
+  }
+  for (const [productId, demand] of Object.entries(transferDemands)) {
+    if (!canConsumeStock(inventoryRow(req.body.fromLocationId, productId), demand)) {
       return res.status(400).json({ error: `Insufficient available stock for ${db.products.find(product => product.id === productId)?.name || productId}` });
     }
   }
-  for (const [productId, quantity] of Object.entries(transferQuantities)) {
-    db.inventory.find(row => row.location_id === req.body.fromLocationId && row.product_id === productId).quantity -= quantity;
+  for (const [productId, demand] of Object.entries(transferDemands)) {
+    consumeStock(inventoryRow(req.body.fromLocationId, productId), demand);
   }
   const sentAt = new Date().toISOString();
   const senderName = db.users.find(user => user.id === req.user.id)?.name || 'Unknown employee';
@@ -575,24 +836,28 @@ app.patch('/api/transfers/:id/receive', (req, res) => {
   if (transfer.status === 'Received') return res.status(409).json({ error: 'Transfer already received' });
   const receivedByName = String(req.body.receivedByName || '').trim();
   if (!receivedByName) return res.status(400).json({ error: 'Enter the name of the person receiving the stock' });
-  const transferQuantities = {};
-  for (const item of transfer.items || []) transferQuantities[item.productId] = (transferQuantities[item.productId] || 0) + Number(item.quantity);
+  const transferAdditions = {};
+  for (const item of transfer.items || []) {
+    const cartons = Number(item.cartonQuantity ?? (item.unit === 'Carton' ? item.unitQuantity ?? Number(item.quantity) / PACKS_PER_CARTON : 0));
+    const packs = Number(item.packQuantity ?? (item.unit === 'Carton' ? 0 : item.unitQuantity ?? item.quantity));
+    transferAdditions[item.productId] ||= { cartons: 0, packs: 0 };
+    transferAdditions[item.productId].cartons += cartons;
+    transferAdditions[item.productId].packs += packs;
+  }
   if (!transfer.stockDispatched) {
-    for (const [productId, quantity] of Object.entries(transferQuantities)) {
-      const from = db.inventory.find(row => row.location_id === transfer.fromLocationId && row.product_id === productId);
-      if (!from || from.quantity - from.reserved_quantity < quantity) {
+    for (const [productId, demand] of Object.entries(transferAdditions)) {
+      const from = inventoryRow(transfer.fromLocationId, productId);
+      if (!canConsumeStock(from, demand)) {
         return res.status(400).json({ error: 'Insufficient available stock at sending location' });
       }
     }
   }
-  for (const [productId, quantity] of Object.entries(transferQuantities)) {
-    const to = db.inventory.find(row => row.location_id === transfer.toLocationId && row.product_id === productId);
+  for (const [productId, addition] of Object.entries(transferAdditions)) {
     if (!transfer.stockDispatched) {
-      const from = db.inventory.find(row => row.location_id === transfer.fromLocationId && row.product_id === productId);
-      from.quantity -= quantity;
+      consumeStock(inventoryRow(transfer.fromLocationId, productId), addition);
     }
-    if (to) to.quantity += quantity;
-    else db.inventory.push({ location_id: transfer.toLocationId, product_id: productId, quantity, reserved_quantity: 0, reorder_level: db.products.find(p => p.id === productId)?.reorder_level || 0 });
+    const to = inventoryRow(transfer.toLocationId, productId) || newInventoryRow(transfer.toLocationId, productId);
+    addStock(to, addition);
   }
   const receivedAt = new Date().toISOString();
   const receiverName = db.users.find(user => user.id === req.user.id)?.name || 'Unknown employee';
@@ -677,13 +942,17 @@ app.post('/api/sales', (req, res) => {
       const carton = db.cartons.find(c => c.id === item.cartonId);
       if (!carton) return res.status(400).json({ error: 'Carton not found' });
       if (!has24Packs(carton)) return res.status(400).json({ error: `Carton ${carton.name} must contain exactly 24 packs` });
-      for (const component of carton.items) deductions[component.productId] = (deductions[component.productId] || 0) + component.quantity * Number(item.quantity);
+      if (!isProductCarton(carton)) return res.status(400).json({ error: `Carton ${carton.name} must contain 24 packs of one product so sealed-carton stock can be tracked` });
+      const productId = carton.items[0].productId;
+      deductions[productId] ||= { packs: 0, cartons: 0 };
+      deductions[productId].cartons += quantity;
       pricedItems.push({ ...item, quantity, unitPrice: Number(carton.price) });
     } else {
       const product = db.products.find(p => p.id === item.productId);
       if (!product) return res.status(400).json({ error: 'Product not found' });
       const unitPrice = req.body.saleType === 'WHOLESALE' ? Number(product.wholesale_price) : Number(product.retail_price);
-      deductions[item.productId] = (deductions[item.productId] || 0) + quantity;
+      deductions[item.productId] ||= { packs: 0, cartons: 0 };
+      deductions[item.productId].packs += quantity;
       pricedItems.push({ ...item, quantity, unitPrice });
     }
   }
@@ -692,8 +961,8 @@ app.post('/api/sales', (req, res) => {
   const subtotal = pricedItems.reduce((sum, i) => sum + i.quantity * i.unitPrice, 0);
   if (discount > subtotal) return res.status(400).json({ error: 'Discount cannot exceed subtotal' });
   const total = subtotal - discount;
-  for (const [productId, quantity] of Object.entries(deductions)) {
-    if (available(req.body.locationId, productId) < quantity) return res.status(400).json({ error: `Insufficient stock for ${db.products.find(p => p.id === productId)?.name}` });
+  for (const [productId, demand] of Object.entries(deductions)) {
+    if (!canConsumeStock(inventoryRow(req.body.locationId, productId), demand)) return res.status(400).json({ error: `Insufficient stock in the required unit for ${db.products.find(p => p.id === productId)?.name}` });
   }
   const payments = [];
   for (const p of req.body.payments || []) {
@@ -712,9 +981,8 @@ app.post('/api/sales', (req, res) => {
     const currentCredit = db.sales.filter(s => s.customerId === customer.id).reduce((sum, s) => sum + Number(s.balanceDue || 0), 0);
     if (creditAmount + currentCredit > Number(customer.credit_limit || 0)) return res.status(400).json({ error: 'Credit sale exceeds the customer credit limit' });
   }
-  for (const [productId, quantity] of Object.entries(deductions)) {
-    const row = db.inventory.find(r => r.location_id === req.body.locationId && r.product_id === productId);
-    row.quantity -= quantity;
+  for (const [productId, demand] of Object.entries(deductions)) {
+    consumeStock(inventoryRow(req.body.locationId, productId), demand);
   }
   const sale = {
     id: id('SALE'), receipt_number: `RCPT-${new Date().getFullYear()}-${String(db.sales.length + 1).padStart(5, '0')}`,
@@ -801,6 +1069,7 @@ app.post('/api/orders', (req, res) => {
       const carton = db.cartons.find(c => c.id === input.cartonId);
       if (!carton) return res.status(400).json({ error: 'Carton not found' });
       if (!has24Packs(carton)) return res.status(400).json({ error: `Carton ${carton.name} must contain exactly 24 packs` });
+      if (!isProductCarton(carton)) return res.status(400).json({ error: `Carton ${carton.name} must contain 24 packs of one product so sealed-carton stock can be tracked` });
       items.push({ cartonId: carton.id, name: carton.name, unit: 'Carton', quantity, unitPrice: Number(carton.price) });
     } else {
       const product = db.products.find(p => p.id === input.productId);
@@ -848,47 +1117,15 @@ app.patch('/api/orders/:id/status', (req, res) => {
     if (order.status !== 'Ready for dispatch') return res.status(409).json({ error: 'Order must be ready for dispatch first' });
     if (order.payment_status !== 'Paid') return res.status(409).json({ error: 'Order must be fully paid before dispatch' });
     if (!isOfficeEmployee(req.user) || !isOfficeLocation(order.locationId)) return res.status(403).json({ error: 'Only Office employees can dispatch orders from Office stock' });
-    const requirements = orderStockRequirements(order.items);
-    if (order.reservationStatus === 'Reserved') {
-      for (const [productId, quantity] of Object.entries(requirements)) {
-        const row = db.inventory.find(r => r.location_id === order.locationId && r.product_id === productId);
-        if (!row || row.quantity < quantity || row.reserved_quantity < quantity) return res.status(409).json({ error: 'Reserved stock is no longer available' });
-      }
-      for (const [productId, quantity] of Object.entries(requirements)) {
-        const row = db.inventory.find(r => r.location_id === order.locationId && r.product_id === productId);
-        row.quantity -= quantity; row.reserved_quantity -= quantity;
-      }
-    } else {
-      for (const [productId, quantity] of Object.entries(requirements)) {
-        if (available(order.locationId, productId) < quantity) return res.status(400).json({ error: `Insufficient stock for ${db.products.find(p => p.id === productId)?.name || productId}` });
-      }
-      for (const [productId, quantity] of Object.entries(requirements)) {
-        db.inventory.find(r => r.location_id === order.locationId && r.product_id === productId).quantity -= quantity;
-      }
-    }
+    try { fulfillOrderStock(order); }
+    catch (e) { return res.status(order.reservationStatus === 'Reserved' ? 409 : 400).json({ error: e.message }); }
     order.reservationStatus = 'Fulfilled';
   }
   if (status === 'Delivered' && order.status !== 'Dispatched') return res.status(409).json({ error: 'Only dispatched orders can be marked delivered' });
   if (status === 'Completed' && order.status === 'Ready for collection') {
     if (order.payment_status !== 'Paid') return res.status(409).json({ error: 'Order must be fully paid before collection' });
-    const requirements = orderStockRequirements(order.items);
-    if (order.reservationStatus === 'Reserved') {
-      for (const [productId, quantity] of Object.entries(requirements)) {
-        const row = db.inventory.find(r => r.location_id === order.locationId && r.product_id === productId);
-        if (!row || row.quantity < quantity || row.reserved_quantity < quantity) return res.status(409).json({ error: 'Reserved stock is no longer available' });
-      }
-      for (const [productId, quantity] of Object.entries(requirements)) {
-        const row = db.inventory.find(r => r.location_id === order.locationId && r.product_id === productId);
-        row.quantity -= quantity; row.reserved_quantity -= quantity;
-      }
-    } else {
-      for (const [productId, quantity] of Object.entries(requirements)) {
-        if (available(order.locationId, productId) < quantity) return res.status(400).json({ error: `Insufficient stock for ${db.products.find(p => p.id === productId)?.name || productId}` });
-      }
-      for (const [productId, quantity] of Object.entries(requirements)) {
-        db.inventory.find(r => r.location_id === order.locationId && r.product_id === productId).quantity -= quantity;
-      }
-    }
+    try { fulfillOrderStock(order); }
+    catch (e) { return res.status(order.reservationStatus === 'Reserved' ? 409 : 400).json({ error: e.message }); }
     order.reservationStatus = 'Fulfilled';
   } else if (status === 'Completed' && order.status !== 'Delivered') {
     return res.status(409).json({ error: 'Order must be delivered or collected before completion' });
@@ -1116,16 +1353,46 @@ app.patch('/api/announcements/:id/replies/:replyId', (req, res) => {
   res.json(reply);
 });
 
-app.post('/api/documents', upload.single('file'), (req, res) => {
+app.post('/api/documents', upload.single('file'), async (req, res, next) => {
   if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
-  const document = { filename: req.file.filename, originalName: req.file.originalname, size: req.file.size, path: `/api/documents/${req.file.filename}`, uploadedAt: new Date().toISOString() };
-  db.documents.push(document); save(); audit(req, 'DOCUMENT_UPLOADED', document.filename);
-  res.status(201).json(document);
+  const document = { filename: req.file.filename, originalName: req.file.originalname, mimetype: req.file.mimetype, size: req.file.size, path: `/api/documents/${req.file.filename}`, uploadedAt: new Date().toISOString() };
+  try {
+    if (database) {
+      const content = await fs.promises.readFile(req.file.path);
+      await database.query(
+        'INSERT INTO dreams_runtime_files (filename, content, content_type, original_name) VALUES ($1, $2, $3, $4)',
+        [document.filename, content, document.mimetype, document.originalName]
+      );
+      await fs.promises.unlink(req.file.path);
+      document.storage = 'database';
+    } else {
+      document.storage = 'local';
+    }
+    db.documents.push(document); save(); audit(req, 'DOCUMENT_UPLOADED', document.filename);
+    res.status(201).json(document);
+  } catch (error) {
+    if (fs.existsSync(req.file.path)) {
+      try { await fs.promises.unlink(req.file.path); }
+      catch (cleanupError) { console.error('Failed to remove temporary upload:', cleanupError); }
+    }
+    return next(error);
+  }
 });
 app.get('/api/documents', (req, res) => res.json(db.documents));
-app.get('/api/documents/:filename', (req, res) => {
+app.get('/api/documents/:filename', async (req, res, next) => {
   const document = db.documents.find(entry => entry.filename === req.params.filename);
   if (!document) return res.status(404).json({ error: 'Document not found' });
+  if (document.storage === 'database') {
+    try {
+      const result = await database.query('SELECT content, content_type FROM dreams_runtime_files WHERE filename = $1', [document.filename]);
+      if (!result.rowCount) return res.status(404).json({ error: 'Document file not found in persistent storage' });
+      res.attachment(document.originalName);
+      res.type(result.rows[0].content_type);
+      return res.send(result.rows[0].content);
+    } catch (error) {
+      return next(error);
+    }
+  }
   res.download(path.join(uploadDir, document.filename), document.originalName);
 });
 
@@ -1141,9 +1408,15 @@ app.patch('/api/stock-adjustments/:id/approve', (req, res) => {
   if (!adjustment) return res.status(404).json({ error: 'Adjustment not found' });
   if (!canAccessLocation(req.user, adjustment.locationId)) return res.status(403).json({ error: 'You do not have access to this business location' });
   if (adjustment.status === 'Approved') return res.status(409).json({ error: 'Adjustment already approved' });
+  for (const item of adjustment.items || []) {
+    const total = Number(item.newQuantity);
+    if (!db.products.some(product => product.id === item.productId) || !Number.isInteger(total) || total < 0) return res.status(400).json({ error: 'Adjustment quantities must be valid non-negative whole numbers' });
+    const row = inventoryRow(adjustment.locationId, item.productId);
+    if (row && total < row.reserved_quantity) return res.status(409).json({ error: 'Adjusted stock cannot be lower than reserved stock' });
+  }
   for (const item of adjustment.items) {
-    const row = db.inventory.find(r => r.location_id === adjustment.locationId && r.product_id === item.productId);
-    if (row) row.quantity = Number(item.newQuantity);
+    const row = inventoryRow(adjustment.locationId, item.productId) || newInventoryRow(adjustment.locationId, item.productId);
+    setStockTotal(row, Number(item.newQuantity));
   }
   adjustment.status = 'Approved'; save(); audit(req, 'STOCK_ADJUSTMENT_APPROVED', adjustment.reference);
   res.json(adjustment);
@@ -1152,7 +1425,7 @@ app.patch('/api/stock-adjustments/:id/approve', (req, res) => {
 app.get('/api/stocktaking', (req, res) => res.json(locationScope(req.user)(db.stocktaking).map(s => ({ ...s, location_name: db.locations.find(l => l.id === s.locationId)?.name }))));
 app.post('/api/stocktaking', (req, res) => {
   if (!canAccessLocation(req.user, req.body.locationId)) return res.status(403).json({ error: 'You do not have access to this business location' });
-  const count = { id: id('CNT'), reference: ref('CNT'), locationId: req.body.locationId, status: 'In progress', counted_at: null, items: db.inventory.filter(r => r.location_id === req.body.locationId).map(r => ({ id: id('CNTI'), productId: r.product_id, name: db.products.find(p => p.id === r.product_id)?.name, recorded_quantity: r.quantity, counted_quantity: r.quantity, variance: 0 })) };
+  const count = { id: id('CNT'), reference: ref('CNT'), locationId: req.body.locationId, status: 'In progress', counted_at: null, items: db.inventory.filter(r => r.location_id === req.body.locationId).map(r => ({ id: id('CNTI'), productId: r.product_id, name: db.products.find(p => p.id === r.product_id)?.name, recorded_cartons: r.carton_quantity, recorded_packs: r.loose_pack_quantity, recorded_quantity: r.quantity, counted_cartons: r.carton_quantity, counted_packs: r.loose_pack_quantity, counted_quantity: r.quantity, variance: 0 })) };
   db.stocktaking.push(count); save(); audit(req, 'STOCKTAKING_STARTED', count.reference);
   res.status(201).json(count);
 });
@@ -1170,9 +1443,22 @@ app.patch('/api/stocktaking/:id/items', (req, res) => {
   for (const update of req.body.items || []) {
     const item = count?.items.find(i => i.id === update.id);
     if (item) {
-      item.counted_quantity = Number(update.countedQuantity);
+      let cartons;
+      let packs;
+      if (update.countedCartons !== undefined || update.countedPacks !== undefined) {
+        cartons = Number(update.countedCartons ?? item.counted_cartons ?? 0);
+        packs = Number(update.countedPacks ?? item.counted_packs ?? item.counted_quantity ?? 0);
+        if (!Number.isInteger(cartons) || cartons < 0 || !Number.isInteger(packs) || packs < 0) return res.status(400).json({ error: 'Counted cartons and packs must be non-negative whole numbers' });
+      } else {
+        cartons = 0;
+        packs = Number(update.countedQuantity);
+      }
+      if (!Number.isInteger(packs) || packs < 0) return res.status(400).json({ error: 'Counted stock must be a non-negative whole number' });
+      item.counted_cartons = cartons;
+      item.counted_packs = packs;
+      item.counted_quantity = cartons * PACKS_PER_CARTON + packs;
       item.variance = item.counted_quantity - item.recorded_quantity;
-      updatedItems.push({ productId: item.productId, countedQuantity: item.counted_quantity });
+      updatedItems.push({ productId: item.productId, countedCartons: item.counted_cartons, countedPacks: item.counted_packs, countedQuantity: item.counted_quantity });
     }
   }
   save(); audit(req, 'STOCKTAKING_ITEMS_UPDATED', count.reference, { items: updatedItems });
@@ -1184,8 +1470,22 @@ app.patch('/api/stocktaking/:id/verify', (req, res) => {
   if (!canAccessLocation(req.user, count.locationId)) return res.status(403).json({ error: 'You do not have access to this business location' });
   if (count.status === 'Verified') return res.status(409).json({ error: 'Stock count already verified' });
   for (const item of count.items) {
-    const row = db.inventory.find(r => r.location_id === count.locationId && r.product_id === item.productId);
-    if (row) row.quantity = item.counted_quantity;
+    const row = inventoryRow(count.locationId, item.productId);
+    if (!row) continue;
+    const total = item.counted_cartons !== undefined && item.counted_packs !== undefined
+      ? item.counted_cartons * PACKS_PER_CARTON + item.counted_packs
+      : Number(item.counted_quantity);
+    if (total < row.reserved_quantity) return res.status(409).json({ error: 'Counted stock cannot be lower than reserved stock' });
+    if (item.counted_cartons !== undefined && item.counted_cartons < row.reserved_cartons) return res.status(409).json({ error: 'Counted cartons cannot be lower than reserved cartons' });
+    if (item.counted_packs !== undefined && item.counted_packs < row.reserved_packs) return res.status(409).json({ error: 'Counted loose packs cannot be lower than reserved loose packs' });
+  }
+  for (const item of count.items) {
+    const row = inventoryRow(count.locationId, item.productId) || newInventoryRow(count.locationId, item.productId);
+    if (item.counted_cartons !== undefined && item.counted_packs !== undefined) {
+      row.carton_quantity = item.counted_cartons;
+      row.loose_pack_quantity = item.counted_packs;
+      syncInventory(row);
+    } else setStockTotal(row, Number(item.counted_quantity));
   }
   count.status = 'Verified'; count.counted_at = new Date().toISOString(); save(); audit(req, 'STOCKTAKING_VERIFIED', count.reference);
   res.json(count);
@@ -1203,11 +1503,12 @@ app.patch('/api/returns/:id/inspect', (req, res) => {
   const returned = db.returns.find(r => r.id === req.params.id);
   if (!returned) return res.status(404).json({ error: 'Return not found' });
   if (!canAccessLocation(req.user, returned.locationId)) return res.status(403).json({ error: 'You do not have access to this return' });
+  if (returned.inspection_status !== 'Awaiting inspection') return res.status(409).json({ error: 'Return has already been inspected' });
   returned.inspection_status = req.body.inspectionStatus;
   if (returned.inspection_status === 'Approved for resale') {
     for (const item of returned.items) {
-      const row = db.inventory.find(r => r.location_id === returned.locationId && r.product_id === item.productId);
-      if (row) row.quantity += Number(item.quantity);
+      const row = inventoryRow(returned.locationId, item.productId) || newInventoryRow(returned.locationId, item.productId);
+      addStock(row, { packs: Number(item.quantity) });
     }
   }
   save(); audit(req, 'RETURN_INSPECTED', returned.return_number);
@@ -1390,3 +1691,27 @@ server.on('error', error => {
   }
   throw error;
 });
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.once(signal, () => {
+    server.close(async error => {
+      if (error) {
+        console.error('Failed to close the API server cleanly:', error);
+        process.exitCode = 1;
+      }
+      try {
+        await saveQueue;
+      } catch (saveError) {
+        console.error('Failed to flush business data during shutdown:', saveError);
+        process.exitCode = 1;
+      }
+      if (database) {
+        try {
+          await database.end();
+        } catch (databaseError) {
+          console.error('Failed to close the database pool cleanly:', databaseError);
+          process.exitCode = 1;
+        }
+      }
+    });
+  });
+}

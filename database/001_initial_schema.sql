@@ -53,10 +53,22 @@ CREATE TABLE IF NOT EXISTS inventory (
   product_id TEXT NOT NULL REFERENCES products(id),
   quantity INTEGER NOT NULL DEFAULT 0 CHECK (quantity >= 0),
   reserved_quantity INTEGER NOT NULL DEFAULT 0 CHECK (reserved_quantity >= 0),
+  carton_quantity INTEGER NOT NULL DEFAULT 0 CHECK (carton_quantity >= 0),
+  loose_pack_quantity INTEGER NOT NULL DEFAULT 0 CHECK (loose_pack_quantity >= 0),
+  reserved_cartons INTEGER NOT NULL DEFAULT 0 CHECK (reserved_cartons >= 0),
+  reserved_packs INTEGER NOT NULL DEFAULT 0 CHECK (reserved_packs >= 0),
   reorder_level INTEGER NOT NULL DEFAULT 0 CHECK (reorder_level >= 0),
   PRIMARY KEY (location_id, product_id),
   CHECK (reserved_quantity <= quantity)
 );
+
+ALTER TABLE inventory ADD COLUMN IF NOT EXISTS carton_quantity INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE inventory ADD COLUMN IF NOT EXISTS loose_pack_quantity INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE inventory ADD COLUMN IF NOT EXISTS reserved_cartons INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE inventory ADD COLUMN IF NOT EXISTS reserved_packs INTEGER NOT NULL DEFAULT 0;
+UPDATE inventory
+SET loose_pack_quantity = quantity, reserved_packs = reserved_quantity
+WHERE quantity > 0 AND carton_quantity = 0 AND loose_pack_quantity = 0;
 
 CREATE TABLE IF NOT EXISTS inventory_movements (
   id TEXT PRIMARY KEY,
