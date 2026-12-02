@@ -491,6 +491,10 @@ app.use('/api', (req, res, next) => {
   releaseExpiredReservations();
   next();
 });
+app.get('/api/me', (req, res) => {
+  const user = db.users.find(entry => entry.id === req.user.id);
+  res.json({ id: req.user.id, name: user?.name || '', role: req.user.role, locationId: req.user.locationId || '' });
+});
 app.get('/api/me/permissions', (req, res) => res.json(permissionCatalog.filter(permission => hasPermission(req.user, permission))));
 app.use('/api', (req, res, next) => {
   const method = req.method;
@@ -933,6 +937,18 @@ app.post('/api/sales', (req, res) => {
   if (!isOfficeEmployee(req.user) || !isOfficeLocation(req.body.locationId)) {
     return res.status(403).json({ error: 'Only employees assigned to the Office can sell, and sales must use Office stock' });
   }
+  const historicalDate = req.body.saleDate;
+  if (historicalDate !== undefined && historicalDate !== null && historicalDate !== '') {
+    if (!isSystemAdministrator(req.user)) return res.status(403).json({ error: 'Only System Administrators can record historical sales' });
+    const parsedDate = /^\d{4}-\d{2}-\d{2}$/.test(historicalDate) ? new Date(`${historicalDate}T12:00:00.000Z`) : null;
+    const todayInNairobi = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Africa/Nairobi', year: 'numeric', month: '2-digit', day: '2-digit'
+    }).format(new Date());
+    if (!parsedDate || parsedDate.toISOString().slice(0, 10) !== historicalDate || historicalDate >= todayInNairobi) {
+      return res.status(400).json({ error: 'Historical sale date must be a valid past date' });
+    }
+  }
+  const isHistoricalSale = Boolean(historicalDate);
   const deductions = {};
   const pricedItems = [];
   for (const item of req.body.items || []) {
@@ -961,8 +977,10 @@ app.post('/api/sales', (req, res) => {
   const subtotal = pricedItems.reduce((sum, i) => sum + i.quantity * i.unitPrice, 0);
   if (discount > subtotal) return res.status(400).json({ error: 'Discount cannot exceed subtotal' });
   const total = subtotal - discount;
-  for (const [productId, demand] of Object.entries(deductions)) {
-    if (!canConsumeStock(inventoryRow(req.body.locationId, productId), demand)) return res.status(400).json({ error: `Insufficient stock in the required unit for ${db.products.find(p => p.id === productId)?.name}` });
+  if (!isHistoricalSale) {
+    for (const [productId, demand] of Object.entries(deductions)) {
+      if (!canConsumeStock(inventoryRow(req.body.locationId, productId), demand)) return res.status(400).json({ error: `Insufficient stock in the required unit for ${db.products.find(p => p.id === productId)?.name}` });
+    }
   }
   const payments = [];
   for (const p of req.body.payments || []) {
@@ -981,11 +999,15 @@ app.post('/api/sales', (req, res) => {
     const currentCredit = db.sales.filter(s => s.customerId === customer.id).reduce((sum, s) => sum + Number(s.balanceDue || 0), 0);
     if (creditAmount + currentCredit > Number(customer.credit_limit || 0)) return res.status(400).json({ error: 'Credit sale exceeds the customer credit limit' });
   }
-  for (const [productId, demand] of Object.entries(deductions)) {
-    consumeStock(inventoryRow(req.body.locationId, productId), demand);
+  if (!isHistoricalSale) {
+    for (const [productId, demand] of Object.entries(deductions)) {
+      consumeStock(inventoryRow(req.body.locationId, productId), demand);
+    }
   }
+  const recordedAt = new Date().toISOString();
+  const saleCreatedAt = isHistoricalSale ? `${historicalDate}T12:00:00.000Z` : recordedAt;
   const sale = {
-    id: id('SALE'), receipt_number: `RCPT-${new Date().getFullYear()}-${String(db.sales.length + 1).padStart(5, '0')}`,
+    id: id('SALE'), receipt_number: `RCPT-${isHistoricalSale ? historicalDate.slice(0, 4) : new Date().getFullYear()}-${String(db.sales.length + 1).padStart(5, '0')}`,
     locationId: req.body.locationId, customerId: req.body.customerId || null, saleType: req.body.saleType,
     locationName: db.locations.find(location => location.id === req.body.locationId)?.name || '',
     customerName: db.customers.find(customer => customer.id === req.body.customerId)?.name || 'Walk-in customer',
@@ -994,9 +1016,10 @@ app.post('/api/sales', (req, res) => {
     items: pricedItems.map(item => ({ ...item, name: item.productId ? db.products.find(p => p.id === item.productId)?.name : db.cartons.find(c => c.id === item.cartonId)?.name, size: item.productId ? (db.products.find(p => p.id === item.productId)?.size || '') : '' })),
     payments, discount, subtotal, total, amountPaid: total - creditAmount, balanceDue: creditAmount,
     paymentStatus: creditAmount ? 'Credit outstanding' : 'Paid', status: 'Completed',
-    cashierId: req.user.id, created_at: new Date().toISOString()
+    cashierId: req.user.id, created_at: saleCreatedAt, recorded_at: recordedAt, historicalEntry: isHistoricalSale
   };
-  db.sales.push(sale); save(); audit(req, 'SALE_COMPLETED', sale.receipt_number);
+  db.sales.push(sale); save();
+  audit(req, isHistoricalSale ? 'HISTORICAL_SALE_RECORDED' : 'SALE_COMPLETED', sale.receipt_number, { saleDate: historicalDate || null, stockAdjusted: !isHistoricalSale });
   res.status(201).json(sale);
 });
 const receiptResponse = sale => ({
