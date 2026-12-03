@@ -68,6 +68,7 @@ const nav=[
   {label:'Returns',to:'/returns',icon:Trash2,permission:'finance.read'},
   {label:'Customers',to:'/customers',icon:Users,permission:'customers.read'},
   {label:'Finance',to:'/finance',icon:WalletCards,permission:'finance.read'},
+  {label:'Accounting',to:'/accounting',icon:BarChart3,permission:'finance.read'},
   {label:'Employees',to:'/employees',icon:UsersIcon,permission:'employees.read'},
   {label:'Attendance',to:'/attendance',icon:CalendarDays,permission:'attendance.read'},
   {label:'Leave',to:'/leave',icon:CheckSquare,permission:'leave.read'},
@@ -111,6 +112,8 @@ function Shell({user,setUser,permissions,children}) {
 function PageHeader({title,subtitle,action}){return <div className="page-header"><div><h1>{title}</h1>{subtitle&&<p>{subtitle}</p>}</div>{action}</div>}
 function EmptyTable({title='No records found'}){return <div className="empty"><Package/><h3>{title}</h3></div>}
 function Modal({title,onClose,children,className=''}){return <div className={`modal-backdrop${className?` ${className}-backdrop`:''}`}><section className={`modal ${className}`}><header><h2>{title}</h2><button onClick={onClose}>×</button></header><div>{children}</div></section></div>}
+async function setArchived(type,id,archived){return api(`/records/${type}/${encodeURIComponent(id)}/archive`,{method:'PATCH',body:JSON.stringify({archived})})}
+function ArchiveToggle({showArchived,onChange}){return <button className="secondary archive-toggle" type="button" onClick={()=>onChange(!showArchived)}>{showArchived?'Hide archived records':'Show archived records'}</button>}
 function ReceiptSlip({receipt,paperWidth,onPaperWidthChange,onPrint}){
   const money=value=>`KSh ${Number(value||0).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2})}`;
   const timestamp=new Date(receipt.created_at);
@@ -132,7 +135,7 @@ function ReceiptSlip({receipt,paperWidth,onPaperWidthChange,onPrint}){
       <table className="receipt-items"><thead><tr><th>Item</th><th>Qty</th><th>Amount</th></tr></thead><tbody>
         {(receipt.items||[]).map((item,index)=><tr key={item.id||index}>
           <td><strong>{item.name||'Item'}</strong>{item.size&&<small>{item.size}</small>}<small>{money(item.unitPrice)} each</small></td>
-          <td>{item.quantity} {item.cartonId?'carton':'pack'}</td><td>{money(Number(item.quantity)*Number(item.unitPrice))}</td>
+          <td>{item.quantity} {item.cartonId?'carton':'pack'}</td><td>{money(item.totalAmount??Number(item.quantity)*Number(item.unitPrice))}</td>
         </tr>)}
       </tbody></table>
       <div className="receipt-total">
@@ -140,7 +143,7 @@ function ReceiptSlip({receipt,paperWidth,onPaperWidthChange,onPrint}){
         <span>Discount</span><b>{money(receipt.discount)}</b>
         <strong>Total</strong><strong>{money(receipt.total)}</strong>
       </div>
-      <div className="receipt-payments">{(receipt.payments||[]).map((payment,index)=><p key={payment.id||index}>{payment.method}: {money(payment.amount)}</p>)}</div>
+      <div className="receipt-payments">{(receipt.payments||[]).map((payment,index)=><p key={payment.id||index}>{payment.method}: {money(payment.amount)}{payment.referenceCode?` · Ref: ${payment.referenceCode}`:''}</p>)}</div>
       <p>Amount paid: {money(receipt.amountPaid)} · Balance due: {money(receipt.balanceDue)}</p>
       <p className="receipt-thanks">Thank you for choosing Dreams Sanitary Panties.</p>
       <button className="primary" type="button" onClick={onPrint}>Print / reprint receipt</button>
@@ -205,7 +208,7 @@ function Inventory(){
 function POS(){
   const [products,setProducts]=useState([]);const [cartons,setCartons]=useState([]);const [locations,setLocations]=useState([]);const [customers,setCustomers]=useState([]);const [methods,setMethods]=useState([]);const [company,setCompany]=useState({});
   const [location,setLocation]=useState('');const [saleType,setSaleType]=useState('RETAIL');const [customer,setCustomer]=useState('');const [cart,setCart]=useState([]);const [method,setMethod]=useState('Cash');const [paid,setPaid]=useState('');const [discount,setDiscount]=useState('0');const [creditRemainder,setCreditRemainder]=useState(false);const [historicalDate,setHistoricalDate]=useState('');
-  const [creditSales,setCreditSales]=useState([]);const [creditSale,setCreditSale]=useState(null);const [collection,setCollection]=useState({method:'Cash',amount:''});
+  const [creditSales,setCreditSales]=useState([]);const [creditSale,setCreditSale]=useState(null);const [collection,setCollection]=useState({method:'Cash',amount:'',referenceCode:''});const [paymentReference,setPaymentReference]=useState('');
   const [message,setMessage]=useState('');const [isError,setIsError]=useState(false);const [receipt,setReceipt]=useState(null);const [paperWidth,setPaperWidth]=useState('80');
   const [currentUser,setCurrentUser]=useState(null);
   const office=locations.find(l=>String(l.code||'').toUpperCase()==='OFF'||String(l.name||'').trim().toLowerCase()==='office');
@@ -221,18 +224,19 @@ function POS(){
   const total=Math.max(0,subtotal-Number(discount||0));
   function notify(text,error=false){setMessage(text);setIsError(error);}
   async function refreshSales(){const sales=await api('/sales');setCreditSales(sales.filter(s=>Number(s.balanceDue)>0));}
-  async function collectCredit(e){e.preventDefault();if(!creditSale)return;try{await api(`/sales/${creditSale.id}/payments`,{method:'POST',body:JSON.stringify({method:collection.method,amount:Number(collection.amount)})});setCreditSale(null);notify('Outstanding balance collected.');await refreshSales();}catch(e){notify(e.message,true);}}
+  async function collectCredit(e){e.preventDefault();if(!creditSale)return;try{await api(`/sales/${creditSale.id}/payments`,{method:'POST',body:JSON.stringify({method:collection.method,amount:Number(collection.amount),referenceCode:collection.referenceCode})});setCreditSale(null);notify('Outstanding balance collected.');await refreshSales();}catch(e){notify(e.message,true);}}
   async function complete(){
     if(!canSell)return notify('Sales must be completed from the Office.',true);
     if(!cart.length||!location)return notify('Add items and select a location.',true);
     const received=method.toLowerCase()==='credit'?0:Number(paid||total);
+    if(received>0&&['mpesa','banktransfer'].includes(method.toLowerCase().replace(/[^a-z0-9]/g,''))&&!paymentReference.trim())return notify(`${method} confirmation code is required.`,true);
     if(received<0||received>total)return notify('Amount received must be between zero and the sale total.',true);
     if(received<total&&!creditRemainder&&method.toLowerCase()!=='credit')return notify('Enable an authorized credit balance or record the full sale amount.',true);
     const payments=method.toLowerCase()==='credit'?[{method,amount:total}]:received>0?[{method,amount:received}]:[];
     if(method.toLowerCase()!=='credit'&&creditRemainder&&received<total)payments.push({method:'Credit',amount:total-received});
     try{
-      const data=await api('/sales',{method:'POST',body:JSON.stringify({locationId:location,customerId:customer||null,saleType,items:cart.map(i=>({productId:i.productId,cartonId:i.cartonId,quantity:Number(i.quantity)})),payments,discount:Number(discount||0),...(historicalDate?{saleDate:historicalDate}:{})})});
-      setReceipt({...data,companyProfile:company});setCart([]);setPaid('');setDiscount('0');setCreditRemainder(false);setHistoricalDate('');notify(`Sale completed — ${data.receipt_number}`);await refreshSales();
+      const data=await api('/sales',{method:'POST',body:JSON.stringify({locationId:location,customerId:customer||null,saleType,items:cart.map(i=>({productId:i.productId,cartonId:i.cartonId,quantity:Number(i.quantity)})),payments:payments.map(payment=>({...payment,referenceCode:payment.method===method?paymentReference.trim():''})),discount:Number(discount||0),...(historicalDate?{saleDate:historicalDate}:{})})});
+      setReceipt({...data,companyProfile:company});setCart([]);setPaid('');setPaymentReference('');setDiscount('0');setCreditRemainder(false);setHistoricalDate('');notify(`Sale completed — ${data.receipt_number}`);await refreshSales();
     }catch(e){notify(e.message,true);}
   }
   async function printReceipt(record){
@@ -248,17 +252,17 @@ function POS(){
       <div className="pos-controls"><select value={location} onChange={e=>setLocation(e.target.value)}>{locations.map(l=><option key={l.id} value={l.id}>{l.name}</option>)}</select><select value={saleType} onChange={e=>{const type=e.target.value;setSaleType(type);setCart(items=>items.map(i=>{const product=products.find(p=>p.id===i.productId);return product?{...i,unitPrice:Number(type==='RETAIL'?product.retail_price:product.wholesale_price)}:i}))}}><option value="RETAIL">Retail</option><option value="WHOLESALE">Wholesale</option></select></div>
       <h3>Packs</h3><div className="product-grid">{products.map(p=><button disabled={!canSell} key={p.id} onClick={()=>addProduct(p)}><span className="product-icon">D</span><strong>{p.name}</strong><small>KSh {Number(saleType==='RETAIL'?p.retail_price:p.wholesale_price).toLocaleString()}</small></button>)}</div>
       <h3>Cartons</h3><div className="product-grid">{cartons.map(c=><button disabled={!canSell} key={c.id} onClick={()=>addCarton(c)}><span className="product-icon carton">24</span><strong>{c.name}</strong><small>KSh {Number(c.price).toLocaleString()}</small></button>)}</div>
-      {canSell&&creditSales.some(s=>s.locationId===location)&&<section className="table-card credit-history"><h3>Outstanding customer credit</h3><table><thead><tr><th>Receipt</th><th>Customer</th><th>Balance</th><th></th></tr></thead><tbody>{creditSales.filter(s=>s.locationId===location).map(s=><tr key={s.id}><td>{s.receipt_number}</td><td>{s.customer_name||'Customer'}</td><td>KSh {Number(s.balanceDue).toLocaleString()}</td><td><button className="secondary" onClick={()=>{setCreditSale(s);setCollection({method:methods.find(m=>m.name.toLowerCase()!=='credit')?.name||'Cash',amount:String(s.balanceDue)})}}>Collect balance</button></td></tr>)}</tbody></table></section>}
+      {canSell&&creditSales.some(s=>s.locationId===location)&&<section className="table-card credit-history"><h3>Outstanding customer credit</h3><table><thead><tr><th>Receipt</th><th>Customer</th><th>Balance</th><th></th></tr></thead><tbody>{creditSales.filter(s=>s.locationId===location).map(s=><tr key={s.id}><td>{s.receipt_number}</td><td>{s.customer_name||'Customer'}</td><td>KSh {Number(s.balanceDue).toLocaleString()}</td><td><button className="secondary" onClick={()=>{setCreditSale(s);setCollection({method:methods.find(m=>m.name.toLowerCase()!=='credit')?.name||'Cash',amount:String(s.balanceDue),referenceCode:''})}}>Collect balance</button></td></tr>)}</tbody></table></section>}
     </section>
     <aside className="cart-panel"><h2>Current sale</h2><select disabled={!canSell} value={customer} onChange={e=>setCustomer(e.target.value)}><option value="">Walk-in customer</option>{customers.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select>
       <div className="cart-items">{cart.map(i=><div key={i.key}><div><strong>{i.name}</strong><small>{i.size?`${i.size} · `:''}{i.unit}</small></div><input aria-label={`Quantity for ${i.name}`} type="number" min="1" value={i.quantity} onChange={e=>setCart(x=>x.map(v=>v.key===i.key?{...v,quantity:Number(e.target.value)}:v))}/><strong>KSh {(i.quantity*i.unitPrice).toLocaleString()}</strong><button aria-label={`Remove ${i.name}`} onClick={()=>setCart(x=>x.filter(v=>v.key!==i.key))}>×</button></div>)}</div>
       {!cart.length&&<div className="cart-empty">Select products to begin</div>}
       <div className="cart-summary"><div><span>Subtotal</span><strong>KSh {subtotal.toLocaleString()}</strong></div>
         {isAdministrator&&<label>Historical sale date (optional)<input type="date" max={historicalDateLimit} value={historicalDate} onChange={e=>setHistoricalDate(e.target.value)}/><small>Past sales are recorded for the selected date and do not change current inventory.</small></label>}
-        <label>Discount<input type="number" min="0" max={subtotal} step="0.01" disabled={!canSell} value={discount} onChange={e=>setDiscount(e.target.value)}/></label><label>Payment method<select disabled={!canSell} value={method} onChange={e=>setMethod(e.target.value)}>{methods.map(m=><option key={m.id} value={m.name}>{m.name}</option>)}</select></label><label>{method.toLowerCase()==='credit'?'Credit amount':'Amount received'}<input type="number" min="0" step="0.01" disabled={!canSell||method.toLowerCase()==='credit'} value={paid} onChange={e=>setPaid(e.target.value)} placeholder={String(total)}/></label>{method.toLowerCase()!=='credit'&&Number(paid||total)<total&&<label className="credit-option"><input type="checkbox" disabled={!canSell} checked={creditRemainder} onChange={e=>setCreditRemainder(e.target.checked)}/> Record remaining KSh {(total-Number(paid||0)).toLocaleString()} as authorized customer credit</label>}<div className="total"><span>Total</span><strong>KSh {total.toLocaleString()}</strong></div><small>Payment verification: manually recorded unless verified by an integration.</small><button className="primary full" disabled={!canSell||!cart.length} onClick={complete}>Complete sale</button></div>
+        <label>Discount<input type="number" min="0" max={subtotal} step="0.01" disabled={!canSell} value={discount} onChange={e=>setDiscount(e.target.value)}/></label><label>Payment method<select disabled={!canSell} value={method} onChange={e=>{setMethod(e.target.value);setPaymentReference('')}}>{methods.map(m=><option key={m.id} value={m.name}>{m.name}</option>)}</select></label><label>{method.toLowerCase()==='credit'?'Credit amount':'Amount received'}<input type="number" min="0" step="0.01" disabled={!canSell||method.toLowerCase()==='credit'} value={paid} onChange={e=>setPaid(e.target.value)} placeholder={String(total)}/></label>{['mpesa','banktransfer'].includes(method.toLowerCase().replace(/[^a-z0-9]/g,''))&&Number(paid||total)>0&&<label>{method} confirmation code<input required value={paymentReference} onChange={e=>setPaymentReference(e.target.value)} placeholder="Enter transaction / confirmation code"/></label>}{method.toLowerCase()!=='credit'&&Number(paid||total)<total&&<label className="credit-option"><input type="checkbox" disabled={!canSell} checked={creditRemainder} onChange={e=>setCreditRemainder(e.target.checked)}/> Record remaining KSh {(total-Number(paid||0)).toLocaleString()} as authorized customer credit</label>}<div className="total"><span>Total</span><strong>KSh {total.toLocaleString()}</strong></div><small>Payment verification: manually recorded unless verified by an integration.</small><button className="primary full" disabled={!canSell||!cart.length} onClick={complete}>Complete sale</button></div>
     </aside>
     {receipt&&<Modal title={`Receipt ${receipt.receipt_number}`} onClose={()=>setReceipt(null)}><ReceiptSlip receipt={receipt} paperWidth={paperWidth} onPaperWidthChange={setPaperWidth} onPrint={()=>printReceipt(receipt)}/></Modal>}
-    {creditSale&&<Modal title={`Collect credit balance · ${creditSale.receipt_number}`} onClose={()=>setCreditSale(null)}><form className="form-grid" onSubmit={collectCredit}><label>Payment method<select value={collection.method} onChange={e=>setCollection({...collection,method:e.target.value})}>{methods.filter(m=>m.name.toLowerCase()!=='credit').map(m=><option key={m.id}>{m.name}</option>)}</select></label><label>Amount<input required type="number" min="0.01" max={Number(creditSale.balanceDue)} step="0.01" value={collection.amount} onChange={e=>setCollection({...collection,amount:e.target.value})}/></label><p className="span">Collection is manually recorded against the sale.</p><div className="form-actions span"><button type="button" className="secondary" onClick={()=>setCreditSale(null)}>Cancel</button><button className="primary">Record collection</button></div></form></Modal>}
+    {creditSale&&<Modal title={`Collect credit balance · ${creditSale.receipt_number}`} onClose={()=>setCreditSale(null)}><form className="form-grid" onSubmit={collectCredit}><label>Payment method<select value={collection.method} onChange={e=>setCollection({...collection,method:e.target.value,referenceCode:''})}>{methods.filter(m=>m.name.toLowerCase()!=='credit').map(m=><option key={m.id}>{m.name}</option>)}</select></label><label>Amount<input required type="number" min="0.01" max={Number(creditSale.balanceDue)} step="0.01" value={collection.amount} onChange={e=>setCollection({...collection,amount:e.target.value})}/></label>{['mpesa','banktransfer'].includes(collection.method.toLowerCase().replace(/[^a-z0-9]/g,''))&&<label>{collection.method} confirmation code<input required value={collection.referenceCode} onChange={e=>setCollection({...collection,referenceCode:e.target.value})}/></label>}<p className="span">Collection is manually recorded against the sale.</p><div className="form-actions span"><button type="button" className="secondary" onClick={()=>setCreditSale(null)}>Cancel</button><button className="primary">Record collection</button></div></form></Modal>}
   </div>;
 }
 
@@ -297,65 +301,143 @@ function Transfers(){
 
 function Orders(){
   const [rows,setRows]=useState([]);const [locations,setLocations]=useState([]);const [customers,setCustomers]=useState([]);const [products,setProducts]=useState([]);const [cartons,setCartons]=useState([]);const [employees,setEmployees]=useState([]);const [methods,setMethods]=useState([]);
-  const [show,setShow]=useState(false);const [payOrder,setPayOrder]=useState(null);const [error,setError]=useState('');
+  const [show,setShow]=useState(false);const [editing,setEditing]=useState(null);const [showArchived,setShowArchived]=useState(false);const [payOrder,setPayOrder]=useState(null);const [error,setError]=useState('');
   const [form,setForm]=useState({customerId:'',locationId:'',source:'WhatsApp',otherSource:'',saleType:'RETAIL',discount:'0',deliveryCharge:'0',deliveryDetails:'',notes:'',assignedEmployeeId:'',reserveStock:false,items:[]});
-  const [selectedItem,setSelectedItem]=useState('');const [payment,setPayment]=useState({method:'Cash',amount:''});
+  const [selectedItem,setSelectedItem]=useState('');const [payment,setPayment]=useState({method:'Cash',amount:'',referenceCode:''});
   const currentUser=JSON.parse(localStorage.getItem('dreams_user')||'{}');
-  async function load(){const [o,l,c,p,ca,u,pm]=await Promise.all([api('/orders'),api('/locations?officeOnly=true'),api('/customers'),api('/products'),api('/cartons'),api('/users'),api('/payment-methods')]);setRows(o);setLocations(l);setCustomers(c);setProducts(p);setCartons(ca);setEmployees(u);setMethods(pm);if(!form.locationId)setForm(f=>({...f,locationId:l[0]?.id||''}));if(!form.assignedEmployeeId)setForm(f=>({...f,assignedEmployeeId:currentUser.id||''}));if(pm.length&&!pm.some(m=>m.name===payment.method))setPayment(v=>({...v,method:pm[0].name}));}
+  async function load(){const [o,l,c,p,ca,u,pm]=await Promise.all([api(`/orders${showArchived?'?includeArchived=true':''}`),api('/locations?officeOnly=true'),api('/customers'),api('/products'),api('/cartons'),api('/users'),api('/payment-methods')]);setRows(o);setLocations(l);setCustomers(c);setProducts(p);setCartons(ca);setEmployees(u);setMethods(pm);if(!form.locationId)setForm(f=>({...f,locationId:l[0]?.id||''}));if(!form.assignedEmployeeId)setForm(f=>({...f,assignedEmployeeId:currentUser.id||''}));if(pm.length&&!pm.some(m=>m.name===payment.method))setPayment(v=>({...v,method:pm[0].name}));}
   const canCreateOfficeOrder=Boolean(locations[0]&&(currentUser.role==='System Administrator'||currentUser.locationId===locations[0].id));
-  useEffect(()=>{load().catch(e=>setError(e.message))},[]);
+  useEffect(()=>{load().catch(e=>setError(e.message))},[showArchived]);
   function addOrderItem(){if(!selectedItem)return;const [kind,itemId]=selectedItem.split(':');const item=kind==='carton'?cartons.find(c=>c.id===itemId):products.find(p=>p.id===itemId);if(!item)return;setForm(f=>({...f,items:[...f.items,{key:`${itemId}-${Date.now()}`,productId:kind==='product'?itemId:null,cartonId:kind==='carton'?itemId:null,name:item.name,unit:kind==='carton'?'Carton':'Pack',quantity:1,unitPrice:kind==='carton'?Number(item.price):Number(f.saleType==='WHOLESALE'?item.wholesale_price:item.retail_price)}]}));setSelectedItem('');}
   const subtotal=form.items.reduce((sum,i)=>sum+Number(i.quantity)*Number(i.unitPrice),0);
   const total=Math.max(0,subtotal-Number(form.discount||0)+Number(form.deliveryCharge||0));
-  async function submit(e){e.preventDefault();setError('');try{const source=form.source==='Other authorized channel'?form.otherSource.trim()||form.source:form.source;await api('/orders',{method:'POST',body:JSON.stringify({...form,source,discount:Number(form.discount),deliveryCharge:Number(form.deliveryCharge),items:form.items.map(({productId,cartonId,quantity})=>({productId,cartonId,quantity:Number(quantity)}))})});setShow(false);setForm(f=>({...f,items:[]}));await load();}catch(e){setError(e.message)}}
+  function openOrderEditor(order){setEditing(order);setForm({customerId:order.customerId||'',locationId:order.locationId,source:order.source||'WhatsApp',otherSource:'',saleType:order.saleType||'RETAIL',discount:String(order.discount||0),deliveryCharge:String(order.deliveryCharge||0),deliveryDetails:order.deliveryDetails||'',notes:order.notes||'',assignedEmployeeId:order.assignedEmployeeId||'',reserveStock:false,items:(order.items||[]).map((item,index)=>({...item,key:`${order.id}-${index}`}))});setError('');setShow(true)}
+  async function submit(e){e.preventDefault();setError('');try{const source=form.source==='Other authorized channel'?form.otherSource.trim()||form.source:form.source;await api(editing?`/orders/${editing.id}`:'/orders',{method:editing?'PATCH':'POST',body:JSON.stringify({...form,source,discount:Number(form.discount),deliveryCharge:Number(form.deliveryCharge),items:form.items.map(({productId,cartonId,quantity})=>({productId,cartonId,quantity:Number(quantity)}))})});setShow(false);setEditing(null);setForm(f=>({...f,items:[]}));await load();}catch(e){setError(e.message)}}
+  async function toggleArchive(order){const archived=!order.archivedAt;if(archived&&!confirm(`Archive ${order.order_number}? Its payment history and any balance will be retained.`))return;try{await setArchived('order',order.id,archived);await load()}catch(e){setError(e.message)}}
   async function updateStatus(order,status){setError('');try{await api(`/orders/${order.id}/status`,{method:'PATCH',body:JSON.stringify({status})});await load();}catch(e){setError(e.message);await load();}}
-  async function addPayment(e){e.preventDefault();if(!payOrder)return;setError('');try{await api(`/orders/${payOrder.id}/payments`,{method:'POST',body:JSON.stringify({method:payment.method,amount:Number(payment.amount)})});setPayOrder(null);setPayment({method:methods[0]?.name||'Cash',amount:''});await load();}catch(e){setError(e.message)}}
-  async function recordPayment(order){setPayOrder(order);setPayment({method:methods[0]?.name||'Cash',amount:String(Math.max(0,Number(order.total)-Number(order.amount_paid||0)))})}
+  async function addPayment(e){e.preventDefault();if(!payOrder)return;setError('');try{await api(`/orders/${payOrder.id}/payments`,{method:'POST',body:JSON.stringify({method:payment.method,amount:Number(payment.amount),referenceCode:payment.referenceCode})});setPayOrder(null);setPayment({method:methods[0]?.name||'Cash',amount:'',referenceCode:''});await load();}catch(e){setError(e.message)}}
+  async function recordPayment(order){setPayOrder(order);setPayment({method:methods[0]?.name||'Cash',amount:String(Math.max(0,Number(order.total)-Number(order.amount_paid||0))),referenceCode:''})}
   const statusOptions=['New','Pending confirmation','Confirmed','Awaiting payment','Partially paid','Paid','Processing','Ready for collection','Ready for dispatch','Dispatched','Delivered','Completed','Cancelled'];
   return <>
-    <PageHeader title="Orders" subtitle="Manage customer orders from enquiry through payment and fulfilment." action={<button className="primary" disabled={!canCreateOfficeOrder} onClick={()=>setShow(true)}><Plus size={17}/>New order</button>}/>
+    <PageHeader title="Orders" subtitle="Manage customer orders from enquiry through payment and fulfilment." action={<button className="primary" disabled={!canCreateOfficeOrder} onClick={()=>{setEditing(null);setForm({...form,items:[]});setShow(true)}}><Plus size={17}/>New order</button>}/>
     {!canCreateOfficeOrder&&<div className="alert">Only Office employees and System Administrators can create sales orders. All fulfilment must use Office stock.</div>}
     {error&&<div className="alert">{error}</div>}
-    <section className="table-card"><table><thead><tr><th>Order / products</th><th>Customer & source</th><th>Fulfilment</th><th>Payment</th><th>Status</th><th>Total</th><th>Actions</th></tr></thead><tbody>{rows.map(r=><tr key={r.id}><td><strong>{r.order_number}</strong><details><summary>{r.items?.length||0} line items</summary>{(r.items||[]).map((i,n)=><div key={n}>{i.name} · {i.unit||'Pack'} × {i.quantity}</div>)}{r.transactionHistory?.map(t=><small key={t.id}>{new Date(t.createdAt).toLocaleString()} · {t.action}</small>)}</details></td><td>{r.customer_name||'Walk-in'}<small>{r.source}</small></td><td>{r.location_name}<small>{r.deliveryDetails||'Collection'}</small><small>Assigned: {r.assigned_employee_name||'—'}</small></td><td>{r.payment_status}<small>Paid KSh {Number(r.amount_paid||0).toLocaleString()}</small></td><td><select aria-label={`Status for ${r.order_number}`} value={r.status} disabled={['Cancelled','Completed'].includes(r.status)} onChange={e=>updateStatus(r,e.target.value)}>{statusOptions.map(s=><option key={s}>{s}</option>)}</select></td><td>KSh {Number(r.total).toLocaleString()}</td><td>{Number(r.total)>Number(r.amount_paid||0)&&r.status!=='Cancelled'&&<button className="secondary" onClick={()=>recordPayment(r)}>Add payment</button>}</td></tr>)}</tbody></table>{!rows.length&&<EmptyTable/>}</section>
-    {show&&<Modal title="Create customer order" onClose={()=>setShow(false)}><form className="form-grid" onSubmit={submit}><label>Customer<select value={form.customerId} onChange={e=>setForm({...form,customerId:e.target.value})}><option value="">Walk-in</option>{customers.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select></label><label>Order source<select value={form.source} onChange={e=>setForm({...form,source:e.target.value})}>{['Physical office sales','WhatsApp','Website','Phone calls','Social media','Wholesale enquiries','Other authorized channel'].map(v=><option key={v}>{v}</option>)}</select></label>{form.source==='Other authorized channel'&&<label>Channel description<input required value={form.otherSource} onChange={e=>setForm({...form,otherSource:e.target.value})}/></label>}<label>Fulfilment location<select required value={form.locationId} onChange={e=>setForm({...form,locationId:e.target.value})}><option value="">Select</option>{locations.map(l=><option key={l.id} value={l.id}>{l.name}</option>)}</select></label><label>Assigned employee<select value={form.assignedEmployeeId} onChange={e=>setForm({...form,assignedEmployeeId:e.target.value})}>{employees.map(u=><option key={u.id} value={u.id}>{u.name}</option>)}</select></label><label>Selling type<select value={form.saleType} onChange={e=>{const type=e.target.value;setForm(f=>({...f,saleType:type,items:f.items.map(i=>{const p=products.find(product=>product.id===i.productId);return p?{...i,unitPrice:Number(type==='WHOLESALE'?p.wholesale_price:p.retail_price)}:i})}))}}><option value="RETAIL">Retail</option><option value="WHOLESALE">Wholesale</option></select></label><div className="order-items span"><label>Add product or selling unit<select value={selectedItem} onChange={e=>setSelectedItem(e.target.value)}><option value="">Select an item</option><optgroup label="Packs">{products.map(p=><option key={p.id} value={`product:${p.id}`}>{p.name}</option>)}</optgroup><optgroup label="Cartons">{cartons.map(c=><option key={c.id} value={`carton:${c.id}`}>{c.name} (24 packs)</option>)}</optgroup></select></label><button type="button" className="secondary" onClick={addOrderItem}>Add item</button>{form.items.map(i=><div className="order-item-row" key={i.key}><span>{i.name} · {i.unit} · KSh {Number(i.unitPrice).toLocaleString()}</span><input aria-label={`Quantity for ${i.name}`} type="number" min="1" value={i.quantity} onChange={e=>setForm(f=>({...f,items:f.items.map(v=>v.key===i.key?{...v,quantity:Number(e.target.value)}:v)}))}/><button type="button" className="secondary" onClick={()=>setForm(f=>({...f,items:f.items.filter(v=>v.key!==i.key)}))}>Remove</button></div>)}</div><label>Discount<input type="number" min="0" step="0.01" value={form.discount} onChange={e=>setForm({...form,discount:e.target.value})}/></label><label>Delivery charges<input type="number" min="0" step="0.01" value={form.deliveryCharge} onChange={e=>setForm({...form,deliveryCharge:e.target.value})}/></label><label className="span">Delivery details<input value={form.deliveryDetails} onChange={e=>setForm({...form,deliveryDetails:e.target.value})} placeholder="Recipient, address and contact"/></label><label className="span">Order notes<textarea value={form.notes} onChange={e=>setForm({...form,notes:e.target.value})}/></label><label className="span"><input type="checkbox" checked={form.reserveStock} onChange={e=>setForm({...form,reserveStock:e.target.checked})}/> Reserve stock when order is confirmed</label><div className="span order-total"><span>Order total (including delivery)</span><strong>KSh {total.toLocaleString()}</strong></div><div className="form-actions span"><button type="button" className="secondary" onClick={()=>setShow(false)}>Cancel</button><button className="primary" disabled={!canCreateOfficeOrder||!form.items.length}>Create order</button></div></form></Modal>}
-    {payOrder&&<Modal title={`Record payment · ${payOrder.order_number}`} onClose={()=>setPayOrder(null)}><form className="form-grid" onSubmit={addPayment}><label>Payment method<select value={payment.method} onChange={e=>setPayment({...payment,method:e.target.value})}>{methods.filter(m=>m.name.toLowerCase()!=='credit').map(m=><option key={m.id}>{m.name}</option>)}</select></label><label>Amount<input required type="number" min="0.01" max={Number(payOrder.total)-Number(payOrder.amount_paid||0)} step="0.01" value={payment.amount} onChange={e=>setPayment({...payment,amount:e.target.value})}/></label><p className="span">Payment is recorded manually. It is not marked independently verified without a payment integration.</p><div className="form-actions span"><button type="button" className="secondary" onClick={()=>setPayOrder(null)}>Cancel</button><button className="primary">Record payment</button></div></form></Modal>}
+    <ArchiveToggle showArchived={showArchived} onChange={setShowArchived}/>
+    <section className="table-card"><table><thead><tr><th>Order / products</th><th>Customer & source</th><th>Fulfilment</th><th>Payment</th><th>Status</th><th>Total</th><th>Actions</th></tr></thead><tbody>{rows.map(r=><tr key={r.id}><td><strong>{r.order_number}</strong>{r.archivedAt&&<small>Archived</small>}<details><summary>{r.items?.length||0} line items</summary>{(r.items||[]).map((i,n)=><div key={n}>{i.name} · {i.unit||'Pack'} × {i.quantity}</div>)}{r.transactionHistory?.map(t=><small key={t.id}>{new Date(t.createdAt).toLocaleString()} · {t.action}</small>)}</details></td><td>{r.customer_name||'Walk-in'}<small>{r.source}</small></td><td>{r.location_name}<small>{r.deliveryDetails||'Collection'}</small><small>Assigned: {r.assigned_employee_name||'—'}</small></td><td>{r.payment_status}<small>Paid KSh {Number(r.amount_paid||0).toLocaleString()}</small>{(r.payments||[]).map((p,index)=><small key={p.id||index}>{p.method}: KSh {Number(p.amount).toLocaleString()}{p.referenceCode?` · Ref: ${p.referenceCode}`:''}</small>)}</td><td><select aria-label={`Status for ${r.order_number}`} value={r.status} disabled={r.archivedAt||['Cancelled','Completed'].includes(r.status)} onChange={e=>updateStatus(r,e.target.value)}>{statusOptions.map(s=><option key={s}>{s}</option>)}</select></td><td>KSh {Number(r.total).toLocaleString()}</td><td className="record-actions">{!r.archivedAt&&r.status==='New'&&Number(r.amount_paid||0)===0&&r.reservationStatus!=='Reserved'&&<button className="secondary" onClick={()=>openOrderEditor(r)}><Edit3 size={15}/>Edit</button>}{!r.archivedAt&&Number(r.total)>Number(r.amount_paid||0)&&r.status!=='Cancelled'&&<button className="secondary" onClick={()=>recordPayment(r)}>Add payment</button>}<button className="secondary" onClick={()=>toggleArchive(r)}>{r.archivedAt?'Restore':'Archive'}</button></td></tr>)}</tbody></table>{!rows.length&&<EmptyTable title={showArchived?'No archived orders':'No orders found'}/>}</section>
+    {show&&<Modal title={editing?`Edit order · ${editing.order_number}`:'Create customer order'} onClose={()=>setShow(false)}><form className="form-grid" onSubmit={submit}><label>Customer<select value={form.customerId} onChange={e=>setForm({...form,customerId:e.target.value})}><option value="">Walk-in</option>{customers.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select></label><label>Order source<select value={form.source} onChange={e=>setForm({...form,source:e.target.value})}>{['Physical office sales','WhatsApp','Website','Phone calls','Social media','Wholesale enquiries','Other authorized channel'].map(v=><option key={v}>{v}</option>)}</select></label>{form.source==='Other authorized channel'&&<label>Channel description<input required value={form.otherSource} onChange={e=>setForm({...form,otherSource:e.target.value})}/></label>}<label>Fulfilment location<select required value={form.locationId} onChange={e=>setForm({...form,locationId:e.target.value})}><option value="">Select</option>{locations.map(l=><option key={l.id} value={l.id}>{l.name}</option>)}</select></label><label>Assigned employee<select value={form.assignedEmployeeId} onChange={e=>setForm({...form,assignedEmployeeId:e.target.value})}>{employees.filter(u=>u.active!==false&&!u.archivedAt).map(u=><option key={u.id} value={u.id}>{u.name}</option>)}</select></label><label>Selling type<select value={form.saleType} onChange={e=>{const type=e.target.value;setForm(f=>({...f,saleType:type,items:f.items.map(i=>{const p=products.find(product=>product.id===i.productId);return p?{...i,unitPrice:Number(type==='WHOLESALE'?p.wholesale_price:p.retail_price)}:i})}))}}><option value="RETAIL">Retail</option><option value="WHOLESALE">Wholesale</option></select></label><div className="order-items span"><label>Add product or selling unit<select value={selectedItem} onChange={e=>setSelectedItem(e.target.value)}><option value="">Select an item</option><optgroup label="Packs">{products.map(p=><option key={p.id} value={`product:${p.id}`}>{p.name}</option>)}</optgroup><optgroup label="Cartons">{cartons.map(c=><option key={c.id} value={`carton:${c.id}`}>{c.name} (24 packs)</option>)}</optgroup></select></label><button type="button" className="secondary" onClick={addOrderItem}>Add item</button>{form.items.map(i=><div className="order-item-row" key={i.key}><span>{i.name} · {i.unit} · KSh {Number(i.unitPrice).toLocaleString()}</span><input aria-label={`Quantity for ${i.name}`} type="number" min="1" value={i.quantity} onChange={e=>setForm(f=>({...f,items:f.items.map(v=>v.key===i.key?{...v,quantity:Number(e.target.value)}:v)}))}/><button type="button" className="secondary" onClick={()=>setForm(f=>({...f,items:f.items.filter(v=>v.key!==i.key)}))}>Remove</button></div>)}</div><label>Discount<input type="number" min="0" step="0.01" value={form.discount} onChange={e=>setForm({...form,discount:e.target.value})}/></label><label>Delivery charges<input type="number" min="0" step="0.01" value={form.deliveryCharge} onChange={e=>setForm({...form,deliveryCharge:e.target.value})}/></label><label className="span">Delivery details<input value={form.deliveryDetails} onChange={e=>setForm({...form,deliveryDetails:e.target.value})} placeholder="Recipient, address and contact"/></label><label className="span">Order notes<textarea value={form.notes} onChange={e=>setForm({...form,notes:e.target.value})}/></label>{!editing&&<label className="span"><input type="checkbox" checked={form.reserveStock} onChange={e=>setForm({...form,reserveStock:e.target.checked})}/> Reserve stock when order is confirmed</label>}<div className="span order-total"><span>Order total (including delivery)</span><strong>KSh {total.toLocaleString()}</strong></div><div className="form-actions span"><button type="button" className="secondary" onClick={()=>setShow(false)}>Cancel</button><button className="primary" disabled={!canCreateOfficeOrder||!form.items.length}>{editing?'Save order':'Create order'}</button></div></form></Modal>}
+    {payOrder&&<Modal title={`Record payment · ${payOrder.order_number}`} onClose={()=>setPayOrder(null)}><form className="form-grid" onSubmit={addPayment}><label>Payment method<select value={payment.method} onChange={e=>setPayment({...payment,method:e.target.value,referenceCode:''})}>{methods.filter(m=>m.name.toLowerCase()!=='credit').map(m=><option key={m.id}>{m.name}</option>)}</select></label><label>Amount<input required type="number" min="0.01" max={Number(payOrder.total)-Number(payOrder.amount_paid||0)} step="0.01" value={payment.amount} onChange={e=>setPayment({...payment,amount:e.target.value})}/></label>{['mpesa','banktransfer'].includes(payment.method.toLowerCase().replace(/[^a-z0-9]/g,''))&&<label>{payment.method} confirmation code<input required value={payment.referenceCode} onChange={e=>setPayment({...payment,referenceCode:e.target.value})}/></label>}<p className="span">Payment is recorded manually. It is not marked independently verified without a payment integration.</p><div className="form-actions span"><button type="button" className="secondary" onClick={()=>setPayOrder(null)}>Cancel</button><button className="primary">Record payment</button></div></form></Modal>}
   </>;
 }
 
 function Customers(){
-  const [rows,setRows]=useState([]);const [show,setShow]=useState(false);const [form,setForm]=useState({name:'',businessName:'',phone:'',email:'',category:'Individual retail customer',creditLimit:''});
-  function load(){api('/customers').then(setRows)}useEffect(load,[]);
-  async function submit(e){e.preventDefault();await api('/customers',{method:'POST',body:JSON.stringify({...form,creditLimit:Number(form.creditLimit||0)})});setShow(false);load()}
+  const [rows,setRows]=useState([]);const [show,setShow]=useState(false);const [editing,setEditing]=useState(null);const [showArchived,setShowArchived]=useState(false);
+  const [form,setForm]=useState({name:'',businessName:'',shopName:'',contactPersonName:'',phone:'',email:'',address:'',category:'Individual retail customer',creditLimit:''});
+  const [error,setError]=useState('');const [notice,setNotice]=useState('');const [importing,setImporting]=useState(false);
+  const user=JSON.parse(localStorage.getItem('dreams_user')||'{}');
+  function load(){api(`/customers${showArchived?'?includeArchived=true':''}`).then(setRows).catch(e=>setError(e.message))}useEffect(()=>{load()},[showArchived]);
+  function openEditor(customer=null){setEditing(customer);setForm(customer?{name:customer.name,businessName:customer.business_name||'',shopName:customer.shop_name||customer.business_name||'',contactPersonName:customer.contact_person_name||'',phone:customer.phone||'',email:customer.email||'',address:customer.address||'',category:customer.category||'Individual retail customer',creditLimit:String(customer.credit_limit||0)}:{name:'',businessName:'',shopName:'',contactPersonName:'',phone:'',email:'',address:'',category:'Individual retail customer',creditLimit:''});setError('');setShow(true)}
+  async function submit(e){e.preventDefault();setError('');try{await api(editing?`/customers/${editing.id}`:'/customers',{method:editing?'PATCH':'POST',body:JSON.stringify({...form,creditLimit:Number(form.creditLimit||0)})});setShow(false);setEditing(null);load()}catch(e){setError(e.message)}}
+  async function toggleArchive(customer){const archived=!customer.archivedAt;if(archived&&!confirm(`Archive customer "${customer.name}"? Existing sales and balances will be retained.`))return;try{await setArchived('customer',customer.id,archived);setNotice(archived?'Customer archived.':'Customer restored.');setError('');load()}catch(e){setError(e.message)}}
+  async function importCsv(event){
+    const file=event.target.files?.[0];event.target.value='';
+    if(!file)return;
+    setError('');setNotice('');setImporting(true);
+    try{
+      const result=await api('/customers/import',{method:'POST',body:JSON.stringify({csv:await file.text()})});
+      setNotice(`Imported ${result.salesImported} historical sales and created ${result.customersCreated} customers. ${result.salesSkipped} previously imported rows were skipped.`);
+      await load();
+    }catch(e){setError(e.message)}finally{setImporting(false)}
+  }
+  function downloadTemplate(){
+    const content='Customer Name,Location,Mobile Number,Shop,Contact Person Name,Quantity(Products Purchased),Amount(Total Cost),Amount Paid,Balance,Payment Date\r\n';
+    const url=URL.createObjectURL(new Blob([content],{type:'text/csv;charset=utf-8'}));
+    const link=document.createElement('a');link.href=url;link.download='legacy-customer-sales-template.csv';link.click();URL.revokeObjectURL(url);
+  }
   return <>
-    <PageHeader title="Customers" subtitle="Central customer, credit and purchase records." action={<button className="primary" onClick={()=>setShow(true)}><Plus size={17}/>Add customer</button>}/>
-    <section className="table-card"><table><thead><tr><th>Customer</th><th>Phone</th><th>Category</th><th>Credit limit</th><th>Status</th></tr></thead><tbody>{rows.map(r=><tr key={r.id}><td><strong>{r.name}</strong><small>{r.business_name||r.customer_number}</small></td><td>{r.phone||'—'}</td><td>{r.category}</td><td>KSh {Number(r.credit_limit).toLocaleString()}</td><td><span className="badge success">Active</span></td></tr>)}</tbody></table>{!rows.length&&<EmptyTable/>}</section>
-    {show&&<Modal title="Add customer" onClose={()=>setShow(false)}><form className="form-grid" onSubmit={submit}><label>Name<input required value={form.name} onChange={e=>setForm({...form,name:e.target.value})}/></label><label>Business name<input value={form.businessName} onChange={e=>setForm({...form,businessName:e.target.value})}/></label><label>Phone<input value={form.phone} onChange={e=>setForm({...form,phone:e.target.value})}/></label><label>Email<input type="email" value={form.email} onChange={e=>setForm({...form,email:e.target.value})}/></label><label>Category<select value={form.category} onChange={e=>setForm({...form,category:e.target.value})}>{['Individual retail customer','Wholesale customer','Pharmacy','Supermarket','Retail shop','Distributor','Institution'].map(v=><option key={v}>{v}</option>)}</select></label><label>Credit limit<input type="number" min="0" value={form.creditLimit} onChange={e=>setForm({...form,creditLimit:e.target.value})}/></label><div className="form-actions span"><button type="button" className="secondary" onClick={()=>setShow(false)}>Cancel</button><button className="primary">Save customer</button></div></form></Modal>}
+    <PageHeader title="Customers" subtitle="Central customer, credit and purchase records." action={<div style={{display:'flex',gap:'.5rem',flexWrap:'wrap'}}>{user.role==='System Administrator'&&<><button type="button" className="secondary" onClick={downloadTemplate}>CSV template</button><label className="secondary upload-btn">{importing?'Importing…':'Import legacy CSV'}<input type="file" accept=".csv,text/csv" disabled={importing} onChange={importCsv}/></label></>}<button className="primary" onClick={()=>openEditor()}><Plus size={17}/>Add customer</button></div>}/>
+    {error&&<div className="alert" role="alert">{error}</div>}{notice&&<div className="success-message" role="status">{notice}</div>}
+    {user.role==='System Administrator'&&<p>Import the spreadsheet as CSV. Use one row per sale; its Location is saved on the customer, while the historical sale is assigned to Office. Imports do not adjust current stock. Product details and original payment methods are not in the spreadsheet, so imported receipts identify them as unavailable / unspecified.</p>}
+    <ArchiveToggle showArchived={showArchived} onChange={setShowArchived}/>
+    <section className="table-card"><table><thead><tr><th>Customer</th><th>Phone</th><th>Location</th><th>Shop / contact person</th><th>Category</th><th>Credit limit</th><th>Status</th><th>Actions</th></tr></thead><tbody>{rows.map(r=><tr key={r.id}><td><strong>{r.name}</strong><small>{r.business_name||r.customer_number}</small></td><td>{r.phone||'—'}</td><td>{r.address||'—'}</td><td>{r.shop_name||r.business_name||'—'}<small>{r.contact_person_name||'—'}</small></td><td>{r.category}</td><td>KSh {Number(r.credit_limit).toLocaleString()}</td><td><span className={`badge ${r.archivedAt?'danger':'success'}`}>{r.archivedAt?'Archived':'Active'}</span></td><td className="record-actions"><button className="secondary" onClick={()=>openEditor(r)}><Edit3 size={15}/>Edit</button><button className="secondary" onClick={()=>toggleArchive(r)}>{r.archivedAt?'Restore':'Archive'}</button></td></tr>)}</tbody></table>{!rows.length&&<EmptyTable title={showArchived?'No archived customers':'No customers found'}/>}</section>
+    {show&&<Modal title={editing?'Edit customer':'Add customer'} onClose={()=>setShow(false)}><form className="form-grid" onSubmit={submit}>{error&&<div className="alert span">{error}</div>}<label>Name<input required value={form.name} onChange={e=>setForm({...form,name:e.target.value})}/></label><label>Shop / business name<input value={form.shopName} onChange={e=>setForm({...form,shopName:e.target.value,businessName:e.target.value})}/></label><label>Contact person name<input value={form.contactPersonName} onChange={e=>setForm({...form,contactPersonName:e.target.value})}/></label><label>Mobile number<input value={form.phone} onChange={e=>setForm({...form,phone:e.target.value})}/></label><label>Location<input value={form.address} onChange={e=>setForm({...form,address:e.target.value})}/></label><label>Email<input type="email" value={form.email} onChange={e=>setForm({...form,email:e.target.value})}/></label><label>Category<select value={form.category} onChange={e=>setForm({...form,category:e.target.value})}>{['Individual retail customer','Wholesale customer','Pharmacy','Supermarket','Retail shop','Distributor','Institution'].map(v=><option key={v}>{v}</option>)}</select></label><label>Credit limit<input type="number" min="0" step="0.01" value={form.creditLimit} onChange={e=>setForm({...form,creditLimit:e.target.value})}/></label><div className="form-actions span"><button type="button" className="secondary" onClick={()=>setShow(false)}>Cancel</button><button className="primary">{editing?'Save changes':'Save customer'}</button></div></form></Modal>}
   </>;
 }
 
 function Finance(){
-  const [rows,setRows]=useState([]);const [show,setShow]=useState(false);const [form,setForm]=useState({category:'Operations',amount:'',description:''});
-  function load(){api('/expenses').then(setRows)}useEffect(load,[]);
-  async function submit(e){e.preventDefault();await api('/expenses',{method:'POST',body:JSON.stringify({...form,amount:Number(form.amount)})});setShow(false);load()}
-  const total=rows.reduce((s,r)=>s+Number(r.amount),0);
+  const [rows,setRows]=useState([]);const [show,setShow]=useState(false);const [editing,setEditing]=useState(null);const [showArchived,setShowArchived]=useState(false);const [message,setMessage]=useState('');const [isError,setIsError]=useState(false);const [form,setForm]=useState({category:'Operations',amount:'',description:''});
+  function load(){api(`/expenses${showArchived?'?includeArchived=true':''}`).then(setRows).catch(e=>{setMessage(e.message);setIsError(true)})}useEffect(()=>{load()},[showArchived]);
+  function openEditor(expense=null){setEditing(expense);setForm(expense?{category:expense.category,amount:String(expense.amount),description:expense.description||''}:{category:'Operations',amount:'',description:''});setShow(true)}
+  async function submit(e){e.preventDefault();setMessage('');try{await api(editing?`/expenses/${editing.id}`:'/expenses',{method:editing?'PATCH':'POST',body:JSON.stringify({...form,amount:Number(form.amount)})});setShow(false);setEditing(null);setMessage(editing?'Expense updated.':'Expense recorded.');setIsError(false);await load()}catch(error){setMessage(error.message);setIsError(true)}}
+  async function toggleArchive(expense){const archived=!expense.archivedAt;if(archived&&!confirm(`Archive expense "${expense.reference}"?`))return;try{await setArchived('expense',expense.id,archived);setMessage(archived?'Expense archived.':'Expense restored.');setIsError(false);await load()}catch(error){setMessage(error.message);setIsError(true)}}
+  const total=rows.filter(row=>!row.archivedAt).reduce((s,r)=>s+Number(r.amount),0);
   return <>
-    <PageHeader title="Finance" subtitle="Track expenses, collections and operational costs." action={<button className="primary" onClick={()=>setShow(true)}><Plus size={17}/>Record expense</button>}/>
+    <PageHeader title="Finance" subtitle="Track expenses, collections and operational costs." action={<button className="primary" onClick={()=>openEditor()}><Plus size={17}/>Record expense</button>}/>
+    {message&&<div className={isError?'alert':'success-message'} role="status">{message}</div>}
+    <ArchiveToggle showArchived={showArchived} onChange={setShowArchived}/>
     <div className="kpis"><article><span>Recorded expenses</span><strong>KSh {total.toLocaleString()}</strong></article><article><span>Pending approvals</span><strong>{rows.filter(r=>r.status==='Pending').length}</strong></article></div>
-    <section className="table-card"><table><thead><tr><th>Reference</th><th>Category</th><th>Description</th><th>Amount</th><th>Status</th><th>Date</th></tr></thead><tbody>{rows.map(r=><tr key={r.id}><td><strong>{r.reference}</strong></td><td>{r.category}</td><td>{r.description||'—'}</td><td>KSh {Number(r.amount).toLocaleString()}</td><td><span className="badge">{r.status}</span></td><td>{new Date(r.expense_date).toLocaleDateString()}</td></tr>)}</tbody></table>{!rows.length&&<EmptyTable/>}</section>
-    {show&&<Modal title="Record expense" onClose={()=>setShow(false)}><form className="form-grid" onSubmit={submit}><label>Category<select value={form.category} onChange={e=>setForm({...form,category:e.target.value})}>{['Operations','Transport','Utilities','Marketing','Office','Repairs','Other'].map(v=><option key={v}>{v}</option>)}</select></label><label>Amount<input required type="number" min="1" value={form.amount} onChange={e=>setForm({...form,amount:e.target.value})}/></label><label className="span">Description<textarea value={form.description} onChange={e=>setForm({...form,description:e.target.value})}/></label><div className="form-actions span"><button type="button" className="secondary" onClick={()=>setShow(false)}>Cancel</button><button className="primary">Save expense</button></div></form></Modal>}
+    <section className="table-card"><table><thead><tr><th>Reference</th><th>Category</th><th>Description</th><th>Amount</th><th>Status</th><th>Date</th><th>Actions</th></tr></thead><tbody>{rows.map(r=><tr key={r.id}><td><strong>{r.reference}</strong>{r.archivedAt&&<small>Archived</small>}</td><td>{r.category}</td><td>{r.description||'—'}</td><td>KSh {Number(r.amount).toLocaleString()}</td><td><span className="badge">{r.status}</span></td><td>{new Date(r.expense_date).toLocaleDateString()}</td><td className="record-actions">{r.status==='Pending'&&!r.archivedAt&&<button className="secondary" onClick={()=>openEditor(r)}><Edit3 size={15}/>Edit</button>}<button className="secondary" onClick={()=>toggleArchive(r)}>{r.archivedAt?'Restore':'Archive'}</button></td></tr>)}</tbody></table>{!rows.length&&<EmptyTable title={showArchived?'No archived expenses':'No expenses recorded'}/>}</section>
+    {show&&<Modal title={editing?'Edit expense':'Record expense'} onClose={()=>setShow(false)}><form className="form-grid" onSubmit={submit}><label>Category<select value={form.category} onChange={e=>setForm({...form,category:e.target.value})}>{['Operations','Transport','Utilities','Marketing','Office','Repairs','Other'].map(v=><option key={v}>{v}</option>)}</select></label><label>Amount<input required type="number" min="1" value={form.amount} onChange={e=>setForm({...form,amount:e.target.value})}/></label><label className="span">Description<textarea value={form.description} onChange={e=>setForm({...form,description:e.target.value})}/></label><div className="form-actions span"><button type="button" className="secondary" onClick={()=>setShow(false)}>Cancel</button><button className="primary">Save expense</button></div></form></Modal>}
+  </>;
+}
+
+function Accounting(){
+  const today=new Date();
+  const dateValue=date=>`${date.getFullYear()}-${String(date.getMonth()+1).padStart(2,'0')}-${String(date.getDate()).padStart(2,'0')}`;
+  const [period,setPeriod]=useState({from:dateValue(new Date(today.getFullYear(),today.getMonth(),1)),to:dateValue(today)});
+  const [data,setData]=useState(null);const [error,setError]=useState('');
+  useEffect(()=>{
+    let active=true;
+    const query=new URLSearchParams(period);
+    api(`/accounting?${query.toString()}`).then(value=>{if(active){setData(value);setError('')}}).catch(e=>{if(active)setError(e.message)});
+    return()=>{active=false};
+  },[period.from,period.to]);
+  const money=value=>`KSh ${Number(value||0).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2})}`;
+  return <>
+    <PageHeader title="Accounting overview" subtitle="Current stock valuation and financial activity for the selected period."/>
+    <section className="accounting-filters">
+      <label>From<input type="date" value={period.from} max={period.to} onChange={e=>setPeriod(current=>({...current,from:e.target.value}))}/></label>
+      <label>To<input type="date" value={period.to} min={period.from} onChange={e=>setPeriod(current=>({...current,to:e.target.value}))}/></label>
+      <span>Stock values use current product prices. Revenue and collections use transaction dates.</span>
+    </section>
+    {error&&<div className="alert" role="alert">{error}</div>}
+    {!data?<div className="empty">Loading accounting data…</div>:<>
+      <div className="kpis accounting-kpis">
+        <article><span>Cartons in stock</span><strong>{Number(data.stock.cartons||0).toLocaleString()}</strong><small>Current stock across accessible locations</small></article>
+        <article><span>Total packs in stock</span><strong>{Number(data.stock.packs||0).toLocaleString()}</strong><small>Includes packs within cartons</small></article>
+        <article><span>Estimated retail stock value</span><strong>{money(data.stock.retailValue)}</strong><small>At current retail prices</small></article>
+        <article><span>Estimated wholesale stock value</span><strong>{money(data.stock.wholesaleValue)}</strong><small>At current wholesale prices</small></article>
+        <article><span>Sales revenue</span><strong>{money(data.sales.revenue)}</strong><small>{Number(data.sales.transactions||0).toLocaleString()} completed sales and orders</small></article>
+        <article><span>Payments collected</span><strong>{money(data.payments.collected)}</strong><small>Payments recorded in this period</small></article>
+        <article><span>Refunds issued</span><strong>{money(data.payments.refunds)}</strong><small>Processed refunds in this period</small></article>
+        <article><span>Accounts receivable</span><strong>{money(data.receivables.total)}</strong><small>Outstanding customer and order balances</small></article>
+      </div>
+      <div className="dashboard-grid accounting-lower">
+        <section className="card chart-card"><header><div><h3>Sales revenue trend</h3><p>Completed sales and orders by transaction date</p></div></header>
+          {data.dailySales.length?<ResponsiveContainer width="100%" height={280}><AreaChart data={data.dailySales}><defs><linearGradient id="accountingSales" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="#b28a3e" stopOpacity={0.35}/><stop offset="95%" stopColor="#b28a3e" stopOpacity={0}/></linearGradient></defs><CartesianGrid strokeDasharray="3 3" vertical={false}/><XAxis dataKey="date"/><YAxis/><Tooltip formatter={value=>money(value)}/><Area type="monotone" dataKey="amount" name="Revenue" stroke="#642441" strokeWidth={3} fill="url(#accountingSales)"/></AreaChart></ResponsiveContainer>:<EmptyTable title="No completed sales in this period"/>}
+        </section>
+        <section className="card accounting-breakdown"><header><div><h3>Receivables breakdown</h3><p>Current unpaid balances</p></div></header>
+          <div><span>POS sales outstanding</span><strong>{money(data.receivables.sales)}</strong></div>
+          <div><span>Orders outstanding</span><strong>{money(data.receivables.orders)}</strong></div>
+          <div><span>Net cash collected</span><strong>{money(data.payments.netCollected)}</strong></div>
+        </section>
+      </div>
+    </>}
   </>;
 }
 
 function Tasks(){
-  const [rows,setRows]=useState([]);const [users,setUsers]=useState([]);const [show,setShow]=useState(false);
+  const [rows,setRows]=useState([]);const [users,setUsers]=useState([]);const [show,setShow]=useState(false);const [editing,setEditing]=useState(null);const [showArchived,setShowArchived]=useState(false);
   const [form,setForm]=useState({title:'',description:'',assignedTo:'',priority:'Medium',deadline:'',publishAnnouncement:true,sendEmail:false});
   const [message,setMessage]=useState('');const [isError,setIsError]=useState(false);
-  function load(){Promise.all([api('/tasks'),api('/users')]).then(([tasks,staff])=>{setRows(tasks);setUsers(staff)}).catch(e=>{setMessage(e.message);setIsError(true)})}
-  useEffect(load,[]);
+  const currentUser=JSON.parse(localStorage.getItem('dreams_user')||'{}');
+  function load(){Promise.all([api(`/tasks${showArchived?'?includeArchived=true':''}`),api('/users')]).then(([tasks,staff])=>{setRows(tasks);setUsers(staff)}).catch(e=>{setMessage(e.message);setIsError(true)})}
+  useEffect(()=>{load()},[showArchived]);
+  function openEditor(task=null){setEditing(task);setForm(task?{title:task.title,description:task.description||'',assignedTo:task.assignedTo||'',priority:task.priority||'Medium',deadline:task.deadline?new Date(task.deadline).toISOString().slice(0,16):'',publishAnnouncement:false,sendEmail:false}:{title:'',description:'',assignedTo:'',priority:'Medium',deadline:'',publishAnnouncement:true,sendEmail:false});setShow(true)}
   async function submit(e){
     e.preventDefault();setMessage('');
     try {
-      const result=await api('/tasks',{method:'POST',body:JSON.stringify(form)});
+      const result=await api(editing?`/tasks/${editing.id}`:'/tasks',{method:editing?'PATCH':'POST',body:JSON.stringify(form)});
+      if(editing){setMessage('Task updated.');setIsError(false);setShow(false);setEditing(null);await load();return}
       const task=result.task||result;
       setRows(current=>[...current,{...task,assigned_name:users.find(user=>user.id===task.assignedTo)?.name||''}]);
       setMessage([`Task "${task.title}" created.`,result.announcement?'Published to Announcements.':'',result.emailSent?'Email sent to the assignee.':''].filter(Boolean).join(' '));
@@ -369,35 +451,36 @@ function Tasks(){
       setMessage(e.message);setIsError(true);
     }
   }
+  async function toggleArchive(task){const archived=!task.archivedAt;if(archived&&!confirm(`Archive task "${task.title}"?`))return;try{await setArchived('task',task.id,archived);setMessage(archived?'Task archived.':'Task restored.');setIsError(false);await load()}catch(e){setMessage(e.message);setIsError(true)}}
   async function retryEmail(task){
     try{await api(`/tasks/${task.id}/email`,{method:'POST'});setRows(current=>current.map(row=>row.id===task.id?{...row,emailStatus:'Sent'}:row));setMessage(`Task email sent to ${task.assigned_name||'the assignee'}.`);setIsError(false)}
     catch(e){setMessage(e.message);setIsError(true)}
   }
   return <>
-    <PageHeader title="Tasks" subtitle="Assign responsibilities, publish updates, and notify assignees." action={<button className="primary" onClick={()=>setShow(true)}><Plus size={17}/>New task</button>}/>
+    <PageHeader title="Tasks" subtitle="Assign responsibilities, publish updates, and notify assignees." action={<button className="primary" onClick={()=>openEditor()}><Plus size={17}/>New task</button>}/>
     {message&&<div className={isError?'alert':'success-message'} role="status">{message}</div>}
-    <div className="task-board">{['Pending','In progress','Under review','Completed'].map(status=><section key={status} className="task-column"><header><h3>{status}</h3><span>{rows.filter(r=>r.status===status).length}</span></header>{rows.filter(r=>r.status===status).map(r=><article key={r.id}><span className={'priority '+r.priority.toLowerCase()}>{r.priority}</span><h4>{r.title}</h4><p>{r.description||'No description'}</p><small>{r.assigned_name||'Unassigned'} · {r.deadline?new Date(r.deadline).toLocaleString():'No deadline'}</small>{r.emailStatus&&<small>Email: {r.emailStatus}</small>}{r.emailStatus==='Failed'&&<button className="secondary" onClick={()=>retryEmail(r)}>Retry email</button>}</article>)}</section>)}</div>
-    {show&&<Modal title="Create task" onClose={()=>setShow(false)}><form className="form-grid" onSubmit={submit}>
+    <ArchiveToggle showArchived={showArchived} onChange={setShowArchived}/>
+    <div className="task-board">{['Pending','In progress','Under review','Completed'].map(status=><section key={status} className="task-column"><header><h3>{status}</h3><span>{rows.filter(r=>r.status===status).length}</span></header>{rows.filter(r=>r.status===status).map(r=><article key={r.id}><span className={'priority '+r.priority.toLowerCase()}>{r.priority}</span>{r.archivedAt&&<span className="badge danger">Archived</span>}<h4>{r.title}</h4><p>{r.description||'No description'}</p><small>{r.assigned_name||'Unassigned'} · {r.deadline?new Date(r.deadline).toLocaleString():'No deadline'}</small>{r.emailStatus&&<small>Email: {r.emailStatus}</small>}{r.emailStatus==='Failed'&&<button className="secondary" onClick={()=>retryEmail(r)}>Retry email</button>}<div className="record-actions">{([r.created_by,r.assignedTo].includes(currentUser.id)||['System Administrator','Managing Director','Operations Manager'].includes(currentUser.role))&&<button className="secondary" onClick={()=>openEditor(r)}><Edit3 size={15}/>Edit</button>}{(r.created_by===currentUser.id||['System Administrator','Managing Director','Operations Manager'].includes(currentUser.role))&&<button className="secondary" onClick={()=>toggleArchive(r)}>{r.archivedAt?'Restore':'Archive'}</button>}</div></article>)}</section>)}</div>
+    {show&&<Modal title={editing?'Edit task':'Create task'} onClose={()=>setShow(false)}><form className="form-grid" onSubmit={submit}>
       <label className="span">Title<input required value={form.title} onChange={e=>setForm({...form,title:e.target.value})}/></label>
       <label className="span">Description<textarea value={form.description} onChange={e=>setForm({...form,description:e.target.value})}/></label>
       <label>Assignee<select value={form.assignedTo} onChange={e=>setForm({...form,assignedTo:e.target.value})}><option value="">Unassigned</option>{users.filter(user=>user.active!==false).map(user=><option key={user.id} value={user.id}>{user.name} · {user.personalEmail||user.email}</option>)}</select></label>
       <label>Priority<select value={form.priority} onChange={e=>setForm({...form,priority:e.target.value})}><option>Low</option><option>Medium</option><option>High</option></select></label>
       <label>Deadline<input type="datetime-local" value={form.deadline} onChange={e=>setForm({...form,deadline:e.target.value})}/></label>
-      <label className="check-option span"><input type="checkbox" checked={form.publishAnnouncement} onChange={e=>setForm({...form,publishAnnouncement:e.target.checked})}/> Publish task to company-wide Announcements</label>
-      <label className="check-option span"><input type="checkbox" checked={form.sendEmail} onChange={e=>setForm({...form,sendEmail:e.target.checked})}/> Email the assignee's personal email address</label>
-      <small className="span">Email delivery requires SMTP_HOST, SMTP_PORT, SMTP_FROM, and optional SMTP_USER/SMTP_PASS server configuration.</small>
-      <div className="form-actions span"><button type="button" className="secondary" onClick={()=>setShow(false)}>Cancel</button><button className="primary">Create task</button></div>
+      {editing&&<label>Status<select value={form.status||editing.status} onChange={e=>setForm({...form,status:e.target.value})}>{['Pending','In progress','Under review','Completed'].map(status=><option key={status}>{status}</option>)}</select></label>}
+      {!editing&&<><label className="check-option span"><input type="checkbox" checked={form.publishAnnouncement} onChange={e=>setForm({...form,publishAnnouncement:e.target.checked})}/> Publish task to company-wide Announcements</label><label className="check-option span"><input type="checkbox" checked={form.sendEmail} onChange={e=>setForm({...form,sendEmail:e.target.checked})}/> Email the assignee's personal email address</label><small className="span">Email delivery requires SMTP_HOST, SMTP_PORT, SMTP_FROM, and optional SMTP_USER/SMTP_PASS server configuration.</small></>}
+      <div className="form-actions span"><button type="button" className="secondary" onClick={()=>setShow(false)}>Cancel</button><button className="primary">{editing?'Save task':'Create task'}</button></div>
     </form></Modal>}
   </>;
 }
 
 function Calendar(){
-  const [rows,setRows]=useState([]);const [show,setShow]=useState(false);const [editing,setEditing]=useState(null);
+  const [rows,setRows]=useState([]);const [show,setShow]=useState(false);const [editing,setEditing]=useState(null);const [showArchived,setShowArchived]=useState(false);
   const [currentMonth,setCurrentMonth]=useState(()=>new Date(new Date().getFullYear(),new Date().getMonth(),1));
   const [selectedDate,setSelectedDate]=useState(()=>new Date());const [message,setMessage]=useState('');const [error,setError]=useState(false);
   const emptyForm={title:'',description:'',startAt:'',endAt:'',eventType:'Meeting',location:'',attendees:''};
   const [form,setForm]=useState(emptyForm);const user=JSON.parse(localStorage.getItem('dreams_user')||'{}');
-  function load(){api('/events').then(setRows).catch(e=>{setMessage(e.message);setError(true)})}useEffect(load,[]);
+  function load(){api(`/events${showArchived?'?includeArchived=true':''}`).then(setRows).catch(e=>{setMessage(e.message);setError(true)})}useEffect(()=>{load()},[showArchived]);
   function localInput(date){const adjusted=new Date(date.getTime()-date.getTimezoneOffset()*60000);return adjusted.toISOString().slice(0,16)}
   function openCreate(date=selectedDate){
     setSelectedDate(new Date(date));
@@ -412,9 +495,10 @@ function Calendar(){
       setShow(false);setEditing(null);setMessage(editing?'Calendar event updated.':'Calendar event scheduled.');setError(false);load();
     }catch(e){setMessage(e.message);setError(true)}
   }
-  async function removeEvent(event){
-    if(!confirm(`Cancel "${event.title}"?`))return;
-    try{await api(`/events/${event.id}`,{method:'DELETE'});setMessage('Calendar event cancelled.');setError(false);load()}catch(e){setMessage(e.message);setError(true)}
+  async function toggleArchive(event){
+    const archived=!event.archivedAt;
+    if(archived&&!confirm(`Archive "${event.title}"? It can be restored later.`))return;
+    try{await setArchived('event',event.id,archived);setMessage(archived?'Calendar event archived.':'Calendar event restored.');setError(false);load()}catch(e){setMessage(e.message);setError(true)}
   }
   const monthStart=new Date(currentMonth.getFullYear(),currentMonth.getMonth(),1);
   const gridStart=new Date(monthStart);gridStart.setDate(1-monthStart.getDay());
@@ -425,6 +509,7 @@ function Calendar(){
   return <>
     <PageHeader title="Company calendar" subtitle="Plan meetings, deliveries, activities, and the full company schedule." action={<button className="primary" onClick={()=>openCreate()}><Plus size={17}/>Add event</button>}/>
     {message&&<div className={error?'alert':'success-message'} role="status">{message}</div>}
+    <ArchiveToggle showArchived={showArchived} onChange={setShowArchived}/>
     <section className="calendar-shell">
       <div className="calendar-toolbar"><button className="secondary" onClick={()=>{const today=new Date();setCurrentMonth(new Date(today.getFullYear(),today.getMonth(),1));setSelectedDate(today)}}>Today</button><div className="calendar-month-nav"><button className="secondary" aria-label="Previous month" onClick={()=>setCurrentMonth(new Date(currentMonth.getFullYear(),currentMonth.getMonth()-1,1))}>‹</button><h2>{currentMonth.toLocaleDateString(undefined,{month:'long',year:'numeric'})}</h2><button className="secondary" aria-label="Next month" onClick={()=>setCurrentMonth(new Date(currentMonth.getFullYear(),currentMonth.getMonth()+1,1))}>›</button></div></div>
       <div className="calendar-grid calendar-weekdays">{['Sun','Mon','Tue','Wed','Thu','Fri','Sat'].map(day=><strong key={day}>{day}</strong>)}</div>
@@ -438,7 +523,7 @@ function Calendar(){
       })}</div>
     </section>
     <section className="card calendar-agenda"><header><div><h3>{selectedDate.toLocaleDateString(undefined,{weekday:'long',month:'long',day:'numeric',year:'numeric'})}</h3><p>{selectedEvents.length} scheduled event{selectedEvents.length===1?'':'s'}</p></div><button className="secondary" onClick={()=>openCreate(selectedDate)}><Plus size={16}/>Add to this day</button></header>
-      {!selectedEvents.length?<EmptyTable title="Nothing scheduled for this day"/>:<div className="event-list">{selectedEvents.map(event=><article key={event.id}><div className="date-box"><CalendarDays size={20}/></div><div><span className="badge">{event.event_type||'Event'}</span><h3>{event.title}</h3><p>{event.description||'No description'} · {event.location||'No location'}</p><small>{event.attendees?`Attendees: ${event.attendees}`:''}</small></div><div className="calendar-event-actions"><time>{new Date(event.start_at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}–{new Date(event.end_at||event.start_at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}</time>{isOwner(event)&&<><button className="secondary" onClick={()=>openEdit(event)}><Edit3 size={15}/>Edit</button><button className="secondary" onClick={()=>removeEvent(event)}>Cancel</button></>}</div></article>)}</div>}
+      {!selectedEvents.length?<EmptyTable title="Nothing scheduled for this day"/>:<div className="event-list">{selectedEvents.map(event=><article key={event.id}><div className="date-box"><CalendarDays size={20}/></div><div><span className="badge">{event.archivedAt?'Archived':event.event_type||'Event'}</span><h3>{event.title}</h3><p>{event.description||'No description'} · {event.location||'No location'}</p><small>{event.attendees?`Attendees: ${event.attendees}`:''}</small></div><div className="calendar-event-actions"><time>{new Date(event.start_at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}–{new Date(event.end_at||event.start_at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}</time>{isOwner(event)&&<><button className="secondary" onClick={()=>openEdit(event)}><Edit3 size={15}/>Edit</button><button className="secondary" onClick={()=>toggleArchive(event)}>{event.archivedAt?'Restore':'Archive'}</button></>}</div></article>)}</div>}
     </section>
     {show&&<Modal title={editing?'Edit calendar event':'Schedule calendar event'} onClose={()=>setShow(false)}><form className="form-grid" onSubmit={submit}>
       <label className="span">Event or meeting title<input required value={form.title} onChange={e=>setForm({...form,title:e.target.value})}/></label>
@@ -454,13 +539,14 @@ function Calendar(){
 }
 
 function Announcements(){
-  const [rows,setRows]=useState([]);const [show,setShow]=useState(false);const [editing,setEditing]=useState(null);
+  const [rows,setRows]=useState([]);const [show,setShow]=useState(false);const [editing,setEditing]=useState(null);const [showArchived,setShowArchived]=useState(false);
   const [form,setForm]=useState({title:'',body:''});const [replyDrafts,setReplyDrafts]=useState({});const [replyParents,setReplyParents]=useState({});
   const [replyEditing,setReplyEditing]=useState(null);const [replyText,setReplyText]=useState('');
   const [message,setMessage]=useState('');const [isError,setIsError]=useState(false);
   const user=JSON.parse(localStorage.getItem('dreams_user')||'{}');
-  function load(){api('/announcements').then(setRows).catch(e=>{setMessage(e.message);setIsError(true)})}useEffect(load,[]);
-  function mayEdit(authorId,createdAt){const time=new Date(createdAt).getTime();return authorId===user.id&&Number.isFinite(time)&&Date.now()-time<=10*60*1000}
+  function load(){api(`/announcements${showArchived?'?includeArchived=true':''}`).then(setRows).catch(e=>{setMessage(e.message);setIsError(true)})}useEffect(()=>{load()},[showArchived]);
+  function mayEdit(authorId){return authorId===user.id||['System Administrator','Managing Director','Operations Manager'].includes(user.role)}
+  function mayEditReply(reply){return reply.authorId===user.id}
   function beginEdit(announcement){setEditing(announcement);setForm({title:announcement.title,body:announcement.body});setShow(true)}
   async function submit(e){
     e.preventDefault();setMessage('');
@@ -476,36 +562,38 @@ function Announcements(){
     try{await api(`/announcements/${announcementId}/replies/${replyId}`,{method:'PATCH',body:JSON.stringify({body:replyText})});setReplyEditing(null);setReplyText('');setIsError(false);load()}
     catch(e){setMessage(e.message);setIsError(true)}
   }
+  async function toggleArchive(announcement){const archived=!announcement.archivedAt;if(archived&&!confirm(`Archive "${announcement.title}"? Its discussion history will be retained.`))return;try{await setArchived('announcement',announcement.id,archived);setMessage(archived?'Announcement archived.':'Announcement restored.');setIsError(false);load()}catch(e){setMessage(e.message);setIsError(true)}}
   return <>
     <PageHeader title="Announcements" subtitle="Company-wide notices with permanent, searchable conversation history." action={<button className="primary" onClick={()=>{setEditing(null);setForm({title:'',body:''});setShow(true)}}><Plus size={17}/>Publish</button>}/>
     {message&&<div className={isError?'alert':'success-message'} role="status">{message}</div>}
+    <ArchiveToggle showArchived={showArchived} onChange={setShowArchived}/>
     <div className="announcement-list">{rows.map(announcement=><article key={announcement.id} className="announcement-card">
-      <div className="megaphone"><Megaphone/></div><div className="announcement-content"><div className="announcement-heading"><h3>{announcement.title}</h3>{mayEdit(announcement.published_by,announcement.published_at)&&<button className="secondary" onClick={()=>beginEdit(announcement)}><Edit3 size={15}/>Edit</button>}</div>
+      <div className="megaphone"><Megaphone/></div><div className="announcement-content"><div className="announcement-heading"><h3>{announcement.title}</h3>{announcement.archivedAt&&<span className="badge danger">Archived</span>}{mayEdit(announcement.published_by)&&<><button className="secondary" onClick={()=>beginEdit(announcement)}><Edit3 size={15}/>Edit</button><button className="secondary" onClick={()=>toggleArchive(announcement)}>{announcement.archivedAt?'Restore':'Archive'}</button></>}</div>
         <p className="announcement-body">{announcement.body}</p><small>Published by {announcement.published_name||'Management'} · {new Date(announcement.published_at).toLocaleString()}{announcement.edited_at?' · Edited':''}{announcement.sourceTaskId?' · Task update':''}</small>
         <div className="announcement-replies"><h4>Conversation ({(announcement.replies||[]).length})</h4>
           {(announcement.replies||[]).map(reply=><div key={reply.id} className={`announcement-reply${reply.parentReplyId?' nested':''}`}>
             <div className="reply-meta"><strong>{reply.authorName||'Employee'}</strong><small>{new Date(reply.createdAt).toLocaleString()}{reply.editedAt?' · Edited':''}</small></div>
             {replyEditing?.announcementId===announcement.id&&replyEditing.replyId===reply.id?<div className="reply-edit"><textarea rows="2" value={replyText} onChange={e=>setReplyText(e.target.value)}/><button className="primary" onClick={()=>saveReply(announcement.id,reply.id)}>Save</button><button className="secondary" onClick={()=>setReplyEditing(null)}>Cancel</button></div>:<p>{reply.body}</p>}
-            {mayEdit(reply.authorId,reply.createdAt)&&replyEditing?.replyId!==reply.id&&<button className="text-button" onClick={()=>{setReplyEditing({announcementId:announcement.id,replyId:reply.id});setReplyText(reply.body)}}>Edit within 10 minutes</button>}
+            {mayEditReply(reply)&&replyEditing?.replyId!==reply.id&&<button className="text-button" onClick={()=>{setReplyEditing({announcementId:announcement.id,replyId:reply.id});setReplyText(reply.body)}}>Edit</button>}
             <button className="text-button" onClick={()=>setReplyParents(current=>({...current,[announcement.id]:reply.id}))}>Reply</button>
             {reply.parentReplyId&&<small>Replying to another comment</small>}
           </div>)}
           <form className="reply-form" onSubmit={e=>submitReply(e,announcement)}><input aria-label={`Reply to ${announcement.title}`} value={replyDrafts[announcement.id]||''} onChange={e=>setReplyDrafts(current=>({...current,[announcement.id]:e.target.value}))} placeholder={replyParents[announcement.id]?'Write a response to this comment…':'Write a reply or comment…'} required/><button className="secondary"><Plus size={15}/>Reply</button>{replyParents[announcement.id]&&<button type="button" className="secondary" onClick={()=>setReplyParents(current=>({...current,[announcement.id]:null}))}>Cancel thread reply</button>}</form>
         </div>
       </div>
-    </article>)}</div>{!rows.length&&<EmptyTable title="No announcements"/>}
+    </article>)}</div>{!rows.length&&<EmptyTable title={showArchived?'No archived announcements':'No announcements'}/>}
     {show&&<Modal title={editing?'Edit announcement':'Publish announcement'} onClose={()=>setShow(false)}><form className="form-grid" onSubmit={submit}><label className="span">Title<input required value={form.title} onChange={e=>setForm({...form,title:e.target.value})}/></label><label className="span">Message<textarea required rows="5" value={form.body} onChange={e=>setForm({...form,body:e.target.value})}/></label><div className="form-actions span"><button type="button" className="secondary" onClick={()=>setShow(false)}>Cancel</button><button className="primary">{editing?'Save changes':'Publish to everyone'}</button></div></form></Modal>}
   </>;
 }
 
 function Employees(){
-  const [rows,setRows]=useState([]);const [locations,setLocations]=useState([]);const [show,setShow]=useState(false);const [editing,setEditing]=useState(null);
+  const [rows,setRows]=useState([]);const [locations,setLocations]=useState([]);const [show,setShow]=useState(false);const [editing,setEditing]=useState(null);const [showArchived,setShowArchived]=useState(false);
   const [form,setForm]=useState({name:'',email:'',personalEmail:'',password:'',role:'Sales Employee',locationId:'',active:true});
   const [message,setMessage]=useState('');const [isError,setIsError]=useState(false);
   const roles=['Managing Director','System Administrator','Operations Manager','Warehouse Manager','Warehouse Employee','Sales Employee','Finance Officer','HR Officer','Marketing Officer','Department Manager'];
   const currentUser=JSON.parse(localStorage.getItem('dreams_user')||'{}');
   const canManageUsers=['System Administrator','Managing Director'].includes(currentUser.role);
-  function load(){Promise.all([api('/users'),api('/locations')]).then(([users,allLocations])=>{setRows(users);setLocations(allLocations)}).catch(e=>{setMessage(e.message);setIsError(true)})}useEffect(load,[]);
+  function load(){Promise.all([api(`/users${showArchived?'?includeArchived=true':''}`),api('/locations')]).then(([users,allLocations])=>{setRows(users);setLocations(allLocations)}).catch(e=>{setMessage(e.message);setIsError(true)})}useEffect(()=>{load()},[showArchived]);
   function openEditor(user=null){setEditing(user);setForm(user?{name:user.name,email:user.email,personalEmail:user.personalEmail||user.email,password:'',role:user.role,locationId:user.locationId||'',active:user.active!==false}:{name:'',email:'',personalEmail:'',password:'',role:'Sales Employee',locationId:'',active:true});setShow(true)}
   async function submit(e){
     e.preventDefault();setMessage('');
@@ -513,11 +601,13 @@ function Employees(){
     try{const saved=await api(editing?`/users/${editing.id}`:'/users',{method:editing?'PATCH':'POST',body:JSON.stringify(body)});setRows(current=>editing?current.map(user=>user.id===saved.id?saved:user):[...current,saved]);setShow(false);setMessage(editing?'User account updated.':'User account created.');setIsError(false)}
     catch(e){setMessage(e.message);setIsError(true)}
   }
+  async function toggleArchive(user){const archived=!user.archivedAt;if(archived&&!confirm(`Archive employee account for ${user.name}? They will no longer be able to sign in.`))return;try{await setArchived('employee',user.id,archived);setMessage(archived?'Employee account archived.':'Employee account restored.');setIsError(false);load()}catch(e){setMessage(e.message);setIsError(true)}}
   return <>
     <PageHeader title="System users" subtitle="Manage login usernames, personal emails, passwords, roles, and location access." action={canManageUsers&&<button className="primary" onClick={()=>openEditor()}><Plus size={17}/>Add user</button>}/>
     {message&&<div className={isError?'alert':'success-message'} role="status">{message}</div>}
     {!canManageUsers&&<p className="system-note">Only a System Administrator or Managing Director can change account credentials or assign roles.</p>}
-    <section className="table-card"><table><thead><tr><th>User</th><th>Username / login</th><th>Personal email</th><th>Role</th><th>Location</th><th>Status</th>{canManageUsers&&<th>Access</th>}</tr></thead><tbody>{rows.map(user=><tr key={user.id}><td><strong>{user.name}</strong></td><td>{user.email}</td><td>{user.personalEmail||user.email}</td><td>{user.role}</td><td>{user.location_name||'Company-wide'}</td><td><span className={'badge '+(user.active?'success':'danger')}>{user.active?'Active':'Inactive'}</span></td>{canManageUsers&&<td><button className="secondary" onClick={()=>openEditor(user)}><Edit3 size={15}/>Edit account</button></td>}</tr>)}</tbody></table>{!rows.length&&<EmptyTable title="No system users"/>}</section>
+    <ArchiveToggle showArchived={showArchived} onChange={setShowArchived}/>
+    <section className="table-card"><table><thead><tr><th>User</th><th>Username / login</th><th>Personal email</th><th>Role</th><th>Location</th><th>Status</th>{canManageUsers&&<th>Access</th>}</tr></thead><tbody>{rows.map(user=><tr key={user.id}><td><strong>{user.name}</strong></td><td>{user.email}</td><td>{user.personalEmail||user.email}</td><td>{user.role}</td><td>{user.location_name||'Company-wide'}</td><td><span className={`badge ${user.archivedAt?'danger':user.active?'success':'warning'}`}>{user.archivedAt?'Archived':user.active?'Active':'Inactive'}</span></td>{canManageUsers&&<td className="record-actions"><button className="secondary" onClick={()=>openEditor(user)}><Edit3 size={15}/>Edit</button><button className="secondary" onClick={()=>toggleArchive(user)}>{user.archivedAt?'Restore':'Archive'}</button></td>}</tr>)}</tbody></table>{!rows.length&&<EmptyTable title={showArchived?'No archived employees':'No system users'}/>}</section>
     {show&&<Modal title={editing?'Edit system user':'Create system user'} onClose={()=>setShow(false)}><form className="form-grid" onSubmit={submit}>
       <label>Full name<input required value={form.name} onChange={e=>setForm({...form,name:e.target.value})}/></label>
       <label>Username / login email<input required type="email" value={form.email} onChange={e=>setForm({...form,email:e.target.value})}/></label>
@@ -532,9 +622,9 @@ function Employees(){
 }
 
 function Documents(){
-  const [rows,setRows]=useState([]);
+  const [rows,setRows]=useState([]);const [showArchived,setShowArchived]=useState(false);const [editing,setEditing]=useState(null);const [name,setName]=useState('');
   const [error,setError]=useState('');
-  useEffect(()=>{api('/documents').then(setRows).catch(e=>setError(e.message))},[]);
+  function load(){api(`/documents${showArchived?'?includeArchived=true':''}`).then(setRows).catch(e=>setError(e.message))}useEffect(()=>{load()},[showArchived]);
   async function upload(e){
     const file=e.target.files[0];if(!file)return;
     setError('');
@@ -555,9 +645,14 @@ function Documents(){
       const link=document.createElement('a');link.href=url;link.download=file.originalName;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
     }catch(e){setError(e.message);}
   }
+  async function saveName(e){e.preventDefault();try{const updated=await api(`/documents/${encodeURIComponent(editing.filename)}`,{method:'PATCH',body:JSON.stringify({originalName:name})});setRows(current=>current.map(file=>file.filename===updated.filename?updated:file));setEditing(null);setError('')}catch(e){setError(e.message)}}
+  async function toggleArchive(file){const archived=!file.archivedAt;if(archived&&!confirm(`Archive "${file.originalName}"? The file will be retained and can be restored.`))return;try{await setArchived('document',file.filename,archived);await load()}catch(e){setError(e.message)}}
   return <><PageHeader title="Documents" subtitle="Central storage for company records." action={<label className="primary upload-btn"><Plus size={17}/>Upload<input type="file" onChange={upload}/></label>}/>
     {error&&<div className="alert">{error}</div>}
-    <section className="document-grid">{rows.map(r=><article key={r.filename}><div className="doc-icon"><FileText/></div><h3>{r.originalName}</h3><p>{Math.ceil(r.size/1024)} KB</p><button className="secondary" type="button" onClick={()=>download(r)}>Download</button></article>)}</section>{!rows.length&&<EmptyTable title="No uploaded documents"/>}</>;
+    <ArchiveToggle showArchived={showArchived} onChange={setShowArchived}/>
+    <section className="document-grid">{rows.map(r=><article key={r.filename}><div className="doc-icon"><FileText/></div><h3>{r.originalName}</h3>{r.archivedAt&&<span className="badge danger">Archived</span>}<p>{Math.ceil(r.size/1024)} KB</p><div className="record-actions"><button className="secondary" type="button" onClick={()=>download(r)}>Download</button><button className="secondary" type="button" onClick={()=>{setEditing(r);setName(r.originalName)}}>Rename</button><button className="secondary" type="button" onClick={()=>toggleArchive(r)}>{r.archivedAt?'Restore':'Archive'}</button></div></article>)}</section>{!rows.length&&<EmptyTable title={showArchived?'No archived documents':'No uploaded documents'}/>}
+    {editing&&<Modal title="Rename document" onClose={()=>setEditing(null)}><form className="form-grid" onSubmit={saveName}><label className="span">File display name<input required value={name} onChange={e=>setName(e.target.value)}/></label><div className="form-actions span"><button type="button" className="secondary" onClick={()=>setEditing(null)}>Cancel</button><button className="primary">Save name</button></div></form></Modal>}
+  </>;
 }
 
 function Reports(){
@@ -824,20 +919,25 @@ function Pricing(){
   </>;
 }
 function Projects(){
-  const [rows,setRows]=useState([]);const [users,setUsers]=useState([]);
-  function load(){Promise.all([api('/projects'),api('/users')]).then(([p,u])=>{setRows(p);setUsers(u);})}useEffect(load,[]);
-  const [show,setShow]=useState(false);const [form,setForm]=useState({name:'',description:'',startDate:'',endDate:''});
-  async function submit(e){e.preventDefault();await api('/projects',{method:'POST',body:JSON.stringify(form)});setShow(false);setForm({name:'',description:'',startDate:'',endDate:''});load();}
+  const [rows,setRows]=useState([]);const [users,setUsers]=useState([]);const [showArchived,setShowArchived]=useState(false);const [message,setMessage]=useState('');const [isError,setIsError]=useState(false);
+  function load(){Promise.all([api(`/projects${showArchived?'?includeArchived=true':''}`),api('/users')]).then(([p,u])=>{setRows(p);setUsers(u);}).catch(e=>{setMessage(e.message);setIsError(true)})}useEffect(()=>{load()},[showArchived]);
+  const [show,setShow]=useState(false);const [editing,setEditing]=useState(null);const [form,setForm]=useState({name:'',description:'',startDate:'',endDate:'',status:'Active'});
+  function openEditor(project=null){setEditing(project);setForm(project?{name:project.name,description:project.description||'',startDate:project.start_date||'',endDate:project.end_date||'',status:project.status||'Active'}:{name:'',description:'',startDate:'',endDate:'',status:'Active'});setShow(true)}
+  async function submit(e){e.preventDefault();try{await api(editing?`/projects/${editing.id}`:'/projects',{method:editing?'PATCH':'POST',body:JSON.stringify(form)});setShow(false);setEditing(null);setMessage(editing?'Project updated.':'Project created.');setIsError(false);await load()}catch(error){setMessage(error.message);setIsError(true)}}
   async function assign(pid){const eid=prompt('Employee ID to assign:');if(eid)await api(`/projects/${pid}/assign`,{method:'POST',body:JSON.stringify({employeeId:eid})}).then(load);}
+  async function toggleArchive(project){const archived=!project.archivedAt;if(archived&&!confirm(`Archive project "${project.name}"?`))return;try{await setArchived('project',project.id,archived);setMessage(archived?'Project archived.':'Project restored.');setIsError(false);await load()}catch(error){setMessage(error.message);setIsError(true)}}
   return <>
-    <PageHeader title="Projects" subtitle="Company projects and assignments." action={<button className="primary" onClick={()=>setShow(true)}><Plus size={17}/>New project</button>}/>
-    <section className="table-card"><table><thead><tr><th>Project</th><th>Description</th><th>Status</th><th>Start</th><th>End</th><th>Actions</th></tr></thead><tbody>{rows.map(r=><tr key={r.id}><td><strong>{r.name}</strong></td><td>{r.description||'-'}</td><td><span className={'badge '+(r.status==='Active'?'success':'warning')}>{r.status}</span></td><td>{r.start_date||'-'}</td><td>{r.end_date||'-'}</td><td><button className="secondary" onClick={()=>assign(r.id)}>Assign employee</button></td></tr>)}</tbody></table></section>
-    {show&&<Modal title="New project" onClose={()=>setShow(false)}><form className="form-grid" onSubmit={submit}>
+    <PageHeader title="Projects" subtitle="Company projects and assignments." action={<button className="primary" onClick={()=>openEditor()}><Plus size={17}/>New project</button>}/>
+    {message&&<div className={isError?'alert':'success-message'} role="status">{message}</div>}
+    <ArchiveToggle showArchived={showArchived} onChange={setShowArchived}/>
+    <section className="table-card"><table><thead><tr><th>Project</th><th>Description</th><th>Status</th><th>Start</th><th>End</th><th>Team</th><th>Actions</th></tr></thead><tbody>{rows.map(r=><tr key={r.id}><td><strong>{r.name}</strong>{r.archivedAt&&<small>Archived</small>}</td><td>{r.description||'-'}</td><td><span className={'badge '+(r.status==='Active'?'success':'warning')}>{r.status}</span></td><td>{r.start_date||'-'}</td><td>{r.end_date||'-'}</td><td>{(r.members||[]).map(id=>users.find(user=>user.id===id)?.name||id).join(', ')||'—'}</td><td className="record-actions">{!r.archivedAt&&<><button className="secondary" onClick={()=>openEditor(r)}><Edit3 size={15}/>Edit</button><button className="secondary" onClick={()=>assign(r.id)}>Assign employee</button></>}<button className="secondary" onClick={()=>toggleArchive(r)}>{r.archivedAt?'Restore':'Archive'}</button></td></tr>)}</tbody></table>{!rows.length&&<EmptyTable title={showArchived?'No archived projects':'No projects found'}/>}</section>
+    {show&&<Modal title={editing?'Edit project':'New project'} onClose={()=>setShow(false)}><form className="form-grid" onSubmit={submit}>
       <label>Project name<input required value={form.name} onChange={e=>setForm({...form,name:e.target.value})}/></label>
       <label>Description<textarea value={form.description} onChange={e=>setForm({...form,description:e.target.value})}/></label>
       <label>Start date<input type="date" value={form.startDate} onChange={e=>setForm({...form,startDate:e.target.value})}/></label>
       <label>End date<input type="date" value={form.endDate} onChange={e=>setForm({...form,endDate:e.target.value})}/></label>
-      <div className="form-actions span"><button type="button" className="secondary" onClick={()=>setShow(false)}>Cancel</button><button className="primary">Create project</button></div>
+      {editing&&<label>Status<select value={form.status} onChange={e=>setForm({...form,status:e.target.value})}>{['Active','On hold','Completed','Cancelled'].map(status=><option key={status}>{status}</option>)}</select></label>}
+      <div className="form-actions span"><button type="button" className="secondary" onClick={()=>setShow(false)}>Cancel</button><button className="primary">{editing?'Save project':'Create project'}</button></div>
     </form></Modal>}
   </>;
 }
@@ -934,7 +1034,7 @@ function App(){
   const routes=[
     ['/', 'dashboard.read', <Dashboard/>],['/pos','pos.use',<POS/>],['/inventory','inventory.read',<Inventory/>],
     ['/transfers','transfers.read',<Transfers/>],['/orders','orders.read',<Orders/>],['/customers','customers.read',<Customers/>],
-    ['/finance','finance.read',<Finance/>],['/employees','employees.read',<Employees/>],['/calendar','calendar.read',<Calendar/>],
+    ['/finance','finance.read',<Finance/>],['/accounting','finance.read',<Accounting/>],['/employees','employees.read',<Employees/>],['/calendar','calendar.read',<Calendar/>],
     ['/tasks','tasks.read',<Tasks/>],['/announcements','announcements.read',<Announcements/>],['/documents','documents.read',<Documents/>],
     ['/reports','reports.read',<Reports/>],['/receipts','receipts.read',<Receipts/>],['/audit','settings.manage',<AuditControls/>],
     ['/stock-adjustments','stock-adjustments.read',<StockAdjustments/>],

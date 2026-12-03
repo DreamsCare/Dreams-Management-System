@@ -123,6 +123,17 @@ td small { display:block; color:#8a989a; }
 .megaphone { width:42px; height:42px; display:grid; place-items:center; border-radius:8px; background:#fff0d5; }
 .document-grid { display:grid; grid-template-columns:repeat(4,1fr); gap:12px; }
 .document-grid article { background:white; border:1px solid #e7eded; border-radius:10px; padding:16px; }
+.accounting-filters { display:flex; align-items:end; flex-wrap:wrap; gap:12px; margin-bottom:16px; padding:14px; background:white; border:1px solid var(--brand-border); border-radius:12px; }
+.accounting-filters label { display:grid; gap:6px; color:var(--brand-muted); font-size:12px; font-weight:700; }
+.accounting-filters input { border:1px solid var(--brand-border); border-radius:8px; padding:9px 10px; background:white; }
+.accounting-filters span { color:var(--brand-muted); font-size:12px; }
+.accounting-kpis { grid-template-columns:repeat(4,minmax(0,1fr)); }
+.accounting-kpis article strong { font-size:20px; }
+.accounting-lower { margin-top:16px; }
+.accounting-breakdown > div { display:flex; justify-content:space-between; gap:12px; padding:16px 4px; border-bottom:1px solid var(--brand-border); }
+.accounting-breakdown > div:last-child { border-bottom:0; }
+.record-actions { display:flex; flex-wrap:wrap; gap:6px; }
+.archive-toggle { margin:0 0 12px; }
 .doc-icon { width:42px; height:42px; display:grid; place-items:center; background:#e7eefb; color:#5578bc; border-radius:8px; }
 .upload-btn { position:relative; }
 .upload-btn input { position:absolute; inset:0; opacity:0; cursor:pointer; }

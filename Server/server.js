@@ -5,10 +5,12 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import nodemailer from 'nodemailer';
 import { randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import pg from 'pg';
+import { parseLegacyCustomerSalesCsv } from './legacy-customer-import.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const dataFile = process.env.DREAMS_DATA_FILE || path.join(__dirname, 'data.json');
@@ -290,6 +292,14 @@ const isProductCarton = carton => has24Packs(carton) && carton.items.length === 
 function paymentMethod(name) {
   return db.paymentMethods.find(m => m.active && m.name.toLowerCase() === String(name || '').trim().toLowerCase());
 }
+function requiresPaymentReference(methodName) {
+  const normalized = String(methodName || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  return normalized.includes('mpesa') || normalized.includes('banktransfer');
+}
+function paymentReference(body, methodName) {
+  const referenceCode = String(body.referenceCode || '').trim();
+  return requiresPaymentReference(methodName) && !referenceCode ? null : referenceCode;
+}
 function logOrder(order, req, action, details = {}) {
   order.transactionHistory.push({ id: id('TXN'), action, details, employeeId: req.user.id, employeeName: db.users.find(u => u.id === req.user.id)?.name || '', createdAt: new Date().toISOString() });
 }
@@ -509,7 +519,7 @@ app.use('/api', (req, res, next) => {
   else if (/^\/transfers(\/|$)/.test(route)) required = ['transfers.read'];
   else if (/^\/orders(\/|$)/.test(route)) required = ['orders.read'];
   else if (/^\/customers(\/|$)/.test(route)) required = ['customers.read'];
-  else if (/^\/(expenses|finance|refunds|returns)(\/|$)/.test(route)) required = ['finance.read'];
+  else if (/^\/(expenses|finance|accounting|refunds|returns)(\/|$)/.test(route)) required = ['finance.read'];
   else if (/^\/(attendance)(\/|$)/.test(route)) required = ['attendance.read'];
   else if (/^\/leave(\/|$)/.test(route)) required = ['leave.read'];
   else if (/^\/events(\/|$)/.test(route)) required = ['calendar.read'];
@@ -575,7 +585,8 @@ const userResponse = (user, currentUser) => {
   return { ...safeUser, location_name: db.locations.find(location => location.id === user.locationId)?.name || '' };
 };
 app.get('/api/users', (req, res) => {
-  const users = db.users.filter(user => canAccessLocation(req.user, user.locationId));
+  const users = db.users.filter(user => canAccessLocation(req.user, user.locationId)
+    && (req.query.includeArchived === 'true' || !user.archivedAt));
   res.json(users.map(user => userResponse(user, req.user)));
 });
 app.post('/api/users', (req, res) => {
@@ -628,7 +639,67 @@ app.patch('/api/users/:id', (req, res) => {
   save(); audit(req, 'EMPLOYEE_ACCOUNT_UPDATED', user.id, { passwordChanged: Boolean(req.body.password) });
   res.json(userResponse(user, req.user));
 });
-app.get('/api/products', (req, res) => res.json(db.products));
+app.patch('/api/records/:type/:id/archive', (req, res) => {
+  if (typeof req.body.archived !== 'boolean') return res.status(400).json({ error: 'Archived state must be true or false' });
+  const { type, id: recordId } = req.params;
+  const definitions = {
+    customer: { rows: db.customers, permission: 'customers.read', key: 'id' },
+    order: { rows: db.orders, permission: 'orders.read', key: 'id' },
+    task: { rows: db.tasks, permission: 'tasks.read', key: 'id' },
+    event: { rows: db.events, permission: 'calendar.read', key: 'id' },
+    announcement: { rows: db.announcements, permission: 'announcements.read', key: 'id' },
+    document: { rows: db.documents, permission: 'documents.read', key: 'filename' },
+    expense: { rows: db.expenses, permission: 'finance.read', key: 'id' },
+    project: { rows: db.projects, permission: 'projects.read', key: 'id' },
+    employee: { rows: db.users, permission: 'employees.read', key: 'id' }
+  };
+  const definition = definitions[type];
+  if (!definition) return res.status(404).json({ error: 'This record type cannot be archived' });
+  if (!hasPermission(req.user, definition.permission)) return res.status(403).json({ error: 'You do not have permission to manage this record' });
+  if (type === 'employee' && !canManageAccounts(req.user)) return res.status(403).json({ error: 'Only a System Administrator or Managing Director can archive employee accounts' });
+  const record = definition.rows.find(entry => String(entry[definition.key]) === recordId);
+  if (!record) return res.status(404).json({ error: `${type[0].toUpperCase()}${type.slice(1)} not found` });
+  if (type === 'order' && !canAccessLocation(req.user, record.locationId)) return res.status(403).json({ error: 'You do not have access to this order' });
+  if (type === 'employee' && !canAccessLocation(req.user, record.locationId)) return res.status(403).json({ error: 'You do not have access to this employee account' });
+  if (['task', 'event', 'announcement'].includes(type)) {
+    const ownerId = type === 'task' ? record.created_by
+      : type === 'event' ? record.created_by
+        : record.published_by;
+    const canManage = type === 'event' ? canManageSettings(req.user) || ['Managing Director', 'Operations Manager'].includes(req.user.role)
+      : canManageSettings(req.user);
+    if (ownerId !== req.user.id && !canManage) return res.status(403).json({ error: `Only the record creator or a manager may archive this ${type}` });
+  }
+  if (type === 'document' && record.uploadedBy && record.uploadedBy !== req.user.id && !canManageSettings(req.user)) {
+    return res.status(403).json({ error: 'Only the document uploader or a System Administrator can archive this file' });
+  }
+  if (type === 'order' && req.body.archived && record.reservationStatus === 'Reserved') {
+    return res.status(409).json({ error: 'Release or fulfil this order reservation before archiving the order' });
+  }
+  if (type === 'employee') {
+    if (record.id === req.user.id && req.body.archived) return res.status(400).json({ error: 'You cannot archive your own account' });
+    if (req.body.archived && record.role === 'System Administrator' && record.active !== false
+      && db.users.filter(user => user.role === 'System Administrator' && user.active !== false).length === 1) {
+      return res.status(400).json({ error: 'The last active System Administrator account cannot be archived' });
+    }
+    if (req.body.archived) {
+      record.activeBeforeArchive = record.active !== false;
+      record.active = false;
+    } else if (record.archivedAt) {
+      record.active = record.activeBeforeArchive !== false;
+      delete record.activeBeforeArchive;
+    }
+  }
+  if (req.body.archived) {
+    record.archivedAt = new Date().toISOString();
+    record.archivedBy = req.user.id;
+  } else {
+    delete record.archivedAt;
+    delete record.archivedBy;
+  }
+  save(); audit(req, `${type.toUpperCase()}_${req.body.archived ? 'ARCHIVED' : 'RESTORED'}`, String(record[definition.key]));
+  res.json(type === 'employee' ? userResponse(record, req.user) : record);
+});
+app.get('/api/products', (req, res) => res.json(db.products.filter(product => req.query.includeArchived === 'true' || !product.archivedAt)));
 app.post('/api/products', (req, res) => {
   if (!canManageSettings(req.user)) return res.status(403).json({ error: 'You are not authorized to manage products' });
   const product = {
@@ -724,11 +795,150 @@ app.patch('/api/cartons/:id', (req, res) => {
   res.json(carton);
 });
 
-app.get('/api/customers', (req, res) => res.json(db.customers));
+app.get('/api/customers', (req, res) => res.json(db.customers.filter(customer => req.query.includeArchived === 'true' || !customer.archivedAt)));
 app.post('/api/customers', (req, res) => {
-  const customer = { id: id('CUS'), customer_number: `CUS-${String(db.customers.length + 1).padStart(5, '0')}`, name: req.body.name, business_name: req.body.businessName || '', phone: req.body.phone || '', email: req.body.email || '', category: req.body.category || 'Individual retail customer', credit_limit: Number(req.body.creditLimit || 0), active: true };
+  const customer = { id: id('CUS'), customer_number: `CUS-${String(db.customers.length + 1).padStart(5, '0')}`, name: req.body.name, business_name: req.body.businessName || '', shop_name: req.body.shopName || req.body.businessName || '', contact_person_name: req.body.contactPersonName || '', phone: req.body.phone || '', email: req.body.email || '', address: req.body.address || '', category: req.body.category || 'Individual retail customer', credit_limit: Number(req.body.creditLimit || 0), active: true };
+  if (!String(customer.name || '').trim() || !Number.isFinite(customer.credit_limit) || customer.credit_limit < 0) return res.status(400).json({ error: 'Customer name and a valid non-negative credit limit are required' });
   db.customers.push(customer); save(); audit(req, 'CUSTOMER_CREATED', customer.customer_number);
   res.status(201).json(customer);
+});
+app.patch('/api/customers/:id', (req, res) => {
+  const customer = db.customers.find(entry => entry.id === req.params.id);
+  if (!customer) return res.status(404).json({ error: 'Customer not found' });
+  const name = String(req.body.name ?? customer.name).trim();
+  const email = String(req.body.email ?? customer.email ?? '').trim();
+  const creditLimit = Number(req.body.creditLimit ?? customer.credit_limit ?? 0);
+  if (!name || !Number.isFinite(creditLimit) || creditLimit < 0) return res.status(400).json({ error: 'Customer name and a valid non-negative credit limit are required' });
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ error: 'Enter a valid email address' });
+  Object.assign(customer, {
+    name, email, phone: String(req.body.phone ?? customer.phone ?? '').trim(),
+    address: String(req.body.address ?? customer.address ?? '').trim(),
+    business_name: String(req.body.businessName ?? customer.business_name ?? '').trim(),
+    shop_name: String(req.body.shopName ?? customer.shop_name ?? customer.business_name ?? '').trim(),
+    contact_person_name: String(req.body.contactPersonName ?? customer.contact_person_name ?? '').trim(),
+    category: String(req.body.category ?? customer.category ?? 'Individual retail customer').trim(),
+    credit_limit: creditLimit
+  });
+  save(); audit(req, 'CUSTOMER_UPDATED', customer.customer_number);
+  res.json(customer);
+});
+app.post('/api/customers/import', (req, res) => {
+  if (!isSystemAdministrator(req.user)) return res.status(403).json({ error: 'Only a System Administrator can import legacy sales' });
+  const office = officeLocation();
+  if (!office) return res.status(409).json({ error: 'Configure an Office location before importing historical sales' });
+
+  let rows;
+  try {
+    rows = parseLegacyCustomerSalesCsv(req.body.csv);
+  } catch (error) {
+    return res.status(400).json({ error: error.message });
+  }
+  if (rows.length > 5000) return res.status(400).json({ error: 'Import is limited to 5,000 sales per CSV file' });
+
+  const today = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Nairobi', year: 'numeric', month: '2-digit', day: '2-digit'
+  }).format(new Date());
+  const validatedRows = [];
+  const fingerprints = new Map();
+  for (const row of rows) {
+    const fail = message => res.status(400).json({ error: `Row ${row.rowNumber}: ${message}` });
+    const name = row.name.trim();
+    const quantity = Number(row.quantity);
+    const parseMoney = value => Number(String(value).replace(/[, ]/g, '').replace(/^KSh/i, ''));
+    const total = parseMoney(row.total);
+    const amountPaid = parseMoney(row.amountPaid);
+    const balance = parseMoney(row.balance);
+    let paymentDate = row.paymentDate.trim().split(/[ T]/)[0];
+    if (/^\d{1,2}[/-]\d{1,2}[/-]\d{4}$/.test(paymentDate)) {
+      const [day, month, year] = paymentDate.split(/[/-]/).map(Number);
+      paymentDate = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    } else {
+      paymentDate = paymentDate.slice(0, 10);
+    }
+    const parsedDate = /^\d{4}-\d{2}-\d{2}$/.test(paymentDate) ? new Date(`${paymentDate}T12:00:00.000Z`) : null;
+    if (!name) return fail('Customer Name is required');
+    if (!row.location.trim()) return fail('Location is required');
+    if (!Number.isInteger(quantity) || quantity <= 0) return fail('Quantity must be a positive whole number');
+    if ([row.total, row.amountPaid, row.balance].some(value => !value.trim())) return fail('Amount (Total Cost), Amount Paid, and Balance are required');
+    if (![total, amountPaid, balance].every(value => Number.isFinite(value) && value >= 0)) return fail('Amount, Amount Paid, and Balance must be valid non-negative amounts');
+    if (amountPaid > total || Math.abs(total - amountPaid - balance) > 0.01) return fail('Amount Paid plus Balance must equal Amount (Total Cost)');
+    if (!parsedDate || parsedDate.toISOString().slice(0, 10) !== paymentDate || paymentDate > today) return fail('Payment Date must be a valid date no later than today');
+    const normalized = {
+      name, location: row.location.trim(), phone: row.phone.trim(), shop: row.shop.trim(),
+      contactPerson: row.contactPerson.trim(), quantity, total: Math.round(total * 100) / 100,
+      amountPaid: Math.round(amountPaid * 100) / 100, balance: Math.round(balance * 100) / 100, paymentDate
+    };
+    const canonical = JSON.stringify(normalized);
+    const duplicateNumber = fingerprints.get(canonical) || 0;
+    fingerprints.set(canonical, duplicateNumber + 1);
+    normalized.importKey = createHash('sha256').update(`${canonical}:${duplicateNumber}`).digest('hex');
+    validatedRows.push(normalized);
+  }
+
+  const phoneKey = value => String(value || '').replace(/\D/g, '');
+  const textKey = value => String(value || '').trim().toLowerCase();
+  let customersCreated = 0;
+  let salesImported = 0;
+  let salesSkipped = 0;
+  for (const row of validatedRows) {
+    let customer = row.phone
+      ? db.customers.find(entry => phoneKey(entry.phone) === phoneKey(row.phone))
+      : null;
+    if (!customer) {
+      customer = db.customers.find(entry => textKey(entry.name) === textKey(row.name)
+        && textKey(entry.shop_name || entry.business_name) === textKey(row.shop));
+    }
+    if (!customer) {
+      customer = {
+        id: id('CUS'), customer_number: `CUS-${String(db.customers.length + 1).padStart(5, '0')}`,
+        name: row.name, business_name: row.shop, shop_name: row.shop,
+        contact_person_name: row.contactPerson, phone: row.phone, email: '',
+        address: row.location, category: 'Wholesale customer', credit_limit: 0, active: true
+      };
+      db.customers.push(customer);
+      customersCreated += 1;
+    } else {
+      customer.name = row.name;
+      customer.shop_name = row.shop || customer.shop_name || customer.business_name || '';
+      customer.business_name = row.shop || customer.business_name || '';
+      customer.contact_person_name = row.contactPerson || customer.contact_person_name || '';
+      customer.phone = row.phone || customer.phone || '';
+      customer.address = row.location || customer.address || '';
+    }
+
+    if (db.sales.some(sale => sale.legacyImportKey === row.importKey)) {
+      salesSkipped += 1;
+      continue;
+    }
+    const recordedAt = new Date().toISOString();
+    const amountPaid = row.amountPaid;
+    const sale = {
+      id: id('SALE'),
+      receipt_number: `LEG-${row.paymentDate.replace(/-/g, '')}-${createHash('sha1').update(row.importKey).digest('hex').slice(0, 8).toUpperCase()}`,
+      locationId: office.id, customerId: customer.id, saleType: 'WHOLESALE',
+      locationName: office.name, customerName: customer.name,
+      cashierName: db.users.find(user => user.id === req.user.id)?.name || '',
+      companyProfile: { ...(db.companyProfile || { name: 'Dreams Sanitary Panties', phone: '', email: '', address: '' }) },
+      items: [{
+        name: 'Imported legacy products (product details unavailable)',
+        quantity: row.quantity, unitPrice: row.total / row.quantity, totalAmount: row.total
+      }],
+      payments: amountPaid > 0 ? [{
+        method: 'Legacy payment (method not specified)', amount: amountPaid,
+        verificationStatus: 'legacy_import', recordedBy: req.user.id, recordedAt: `${row.paymentDate}T12:00:00.000Z`
+      }] : [],
+      discount: 0, subtotal: row.total, total: row.total, amountPaid, balanceDue: row.balance,
+      paymentStatus: row.balance > 0 ? 'Credit outstanding' : 'Paid', status: 'Completed',
+      cashierId: req.user.id, created_at: `${row.paymentDate}T12:00:00.000Z`,
+      recorded_at: recordedAt, historicalEntry: true, legacyQuantity: row.quantity,
+      legacyImportKey: row.importKey, legacyPaymentDate: row.paymentDate,
+      legacyPaymentMethodUnspecified: amountPaid > 0
+    };
+    db.sales.push(sale);
+    salesImported += 1;
+  }
+  audit(req, 'LEGACY_SALES_IMPORTED', `${salesImported} sales`, { customersCreated, salesImported, salesSkipped });
+  res.status(201).json({ customersCreated, salesImported, salesSkipped });
 });
 
 app.get('/api/inventory', (req, res) => {
@@ -932,6 +1142,7 @@ app.post('/api/sales', (req, res) => {
   releaseExpiredReservations();
   if (!canAccessLocation(req.user, req.body.locationId)) return res.status(403).json({ error: 'You do not have access to this business location' });
   if (!db.locations.find(l => l.id === req.body.locationId)) return res.status(400).json({ error: 'Location not found' });
+  if (req.body.customerId && !db.customers.some(customer => customer.id === req.body.customerId && !customer.archivedAt)) return res.status(400).json({ error: 'Customer not found or is archived' });
   if (!(req.body.items || []).length) return res.status(400).json({ error: 'Sale items are required' });
   if (!officeLocation()) return res.status(409).json({ error: 'Office location is not configured' });
   if (!isOfficeEmployee(req.user) || !isOfficeLocation(req.body.locationId)) {
@@ -987,7 +1198,9 @@ app.post('/api/sales', (req, res) => {
     const method = paymentMethod(p.method);
     const amount = Number(p.amount);
     if (!method || !Number.isFinite(amount) || amount <= 0) return res.status(400).json({ error: 'Each payment must use an active method and a positive amount' });
-    payments.push({ method: method.name, amount, verificationStatus: 'manually_recorded', recordedBy: req.user.id, recordedAt: new Date().toISOString() });
+    const referenceCode = paymentReference(p, method.name);
+    if (referenceCode === null) return res.status(400).json({ error: `${method.name} confirmation code is required` });
+    payments.push({ method: method.name, amount, referenceCode, verificationStatus: 'manually_recorded', recordedBy: req.user.id, recordedAt: new Date().toISOString() });
   }
   const allocated = payments.reduce((sum, p) => sum + p.amount, 0);
   if (Math.abs(allocated - total) > 0.01) return res.status(400).json({ error: 'Payments and authorized credit must add up to the sale total' });
@@ -1055,8 +1268,10 @@ app.post('/api/sales/:id/payments', (req, res) => {
   if (!method || method.name.toLowerCase() === 'credit' || !Number.isFinite(amount) || amount <= 0) {
     return res.status(400).json({ error: 'Choose an active collection method and enter a positive amount' });
   }
+  const referenceCode = paymentReference(req.body, method.name);
+  if (referenceCode === null) return res.status(400).json({ error: `${method.name} confirmation code is required` });
   if (amount > Number(sale.balanceDue)) return res.status(400).json({ error: 'Collection exceeds the outstanding balance' });
-  sale.payments.push({ method: method.name, amount, verificationStatus: 'manually_recorded', recordedBy: req.user.id, recordedAt: new Date().toISOString() });
+  sale.payments.push({ method: method.name, amount, referenceCode, verificationStatus: 'manually_recorded', recordedBy: req.user.id, recordedAt: new Date().toISOString() });
   sale.amountPaid = Number(sale.amountPaid || 0) + amount; sale.balanceDue -= amount;
   sale.paymentStatus = sale.balanceDue <= 0.01 ? 'Paid' : 'Credit outstanding';
   if (sale.balanceDue <= 0.01) sale.balanceDue = 0;
@@ -1066,7 +1281,8 @@ app.post('/api/sales/:id/payments', (req, res) => {
 
 app.get('/api/orders', (req, res) => {
   releaseExpiredReservations();
-  res.json(db.orders.filter(o => canAccessLocation(req.user, o.locationId)).map(o => ({
+  res.json(db.orders.filter(o => canAccessLocation(req.user, o.locationId)
+    && (req.query.includeArchived === 'true' || !o.archivedAt)).map(o => ({
   ...o, customer_name: db.customers.find(c => c.id === o.customerId)?.name, customer_phone: db.customers.find(c => c.id === o.customerId)?.phone || '',
   location_name: db.locations.find(l => l.id === o.locationId)?.name,
   assigned_employee_name: db.users.find(u => u.id === o.assignedEmployeeId)?.name || ''
@@ -1082,7 +1298,7 @@ app.post('/api/orders', (req, res) => {
   if (!(req.body.items || []).length) return res.status(400).json({ error: 'At least one order item is required' });
   const source = String(req.body.source || '').trim();
   if (!source) return res.status(400).json({ error: 'Order source is required' });
-  if (req.body.customerId && !db.customers.some(c => c.id === req.body.customerId)) return res.status(400).json({ error: 'Customer not found' });
+  if (req.body.customerId && !db.customers.some(c => c.id === req.body.customerId && !c.archivedAt)) return res.status(400).json({ error: 'Customer not found or is archived' });
   const saleType = req.body.saleType === 'WHOLESALE' ? 'WHOLESALE' : 'RETAIL';
   const items = [];
   for (const input of req.body.items) {
@@ -1116,14 +1332,63 @@ app.post('/api/orders', (req, res) => {
     deliveryDetails: req.body.deliveryDetails || '', notes: req.body.notes || '',
     transactionHistory: [], created_at: new Date().toISOString()
   };
-  if (!db.users.some(u => u.id === order.assignedEmployeeId)) return res.status(400).json({ error: 'Assigned employee not found' });
+  if (!db.users.some(u => u.id === order.assignedEmployeeId && u.active !== false && !u.archivedAt)) return res.status(400).json({ error: 'Select an active employee' });
   logOrder(order, req, 'Order created', { source, fulfilmentLocationId: order.locationId });
   db.orders.push(order); save(); audit(req, 'ORDER_CREATED', order.order_number);
   res.status(201).json(order);
 });
+app.patch('/api/orders/:id', (req, res) => {
+  const order = db.orders.find(entry => entry.id === req.params.id);
+  if (!order) return res.status(404).json({ error: 'Order not found' });
+  if (!canAccessLocation(req.user, order.locationId)) return res.status(403).json({ error: 'You do not have access to this order' });
+  if (order.status !== 'New' || Number(order.amount_paid || 0) > 0 || order.reservationStatus === 'Reserved') {
+    return res.status(409).json({ error: 'Only new, unpaid orders without a stock reservation can be edited' });
+  }
+  const customerId = String(req.body.customerId ?? order.customerId ?? '');
+  if (customerId && !db.customers.some(customer => customer.id === customerId && !customer.archivedAt)) return res.status(400).json({ error: 'Customer not found or is archived' });
+  const locationId = String(req.body.locationId ?? order.locationId);
+  if (!canAccessLocation(req.user, locationId) || !isOfficeLocation(locationId)) return res.status(403).json({ error: 'Orders must use an accessible Office fulfilment location' });
+  const source = String(req.body.source ?? order.source).trim();
+  const assignedEmployeeId = String(req.body.assignedEmployeeId ?? order.assignedEmployeeId);
+  if (!source) return res.status(400).json({ error: 'Order source is required' });
+  if (!db.users.some(user => user.id === assignedEmployeeId && user.active !== false && !user.archivedAt)) return res.status(400).json({ error: 'Select an active assigned employee' });
+  const saleType = req.body.saleType === 'WHOLESALE' ? 'WHOLESALE' : req.body.saleType === 'RETAIL' ? 'RETAIL' : order.saleType;
+  const inputs = req.body.items ?? order.items;
+  if (!Array.isArray(inputs) || !inputs.length) return res.status(400).json({ error: 'At least one order item is required' });
+  const items = [];
+  for (const input of inputs) {
+    const quantity = Number(input.quantity);
+    if (!Number.isInteger(quantity) || quantity <= 0) return res.status(400).json({ error: 'Order quantities must be positive whole numbers' });
+    if (input.cartonId) {
+      const carton = db.cartons.find(entry => entry.id === input.cartonId);
+      if (!carton || !isProductCarton(carton)) return res.status(400).json({ error: 'Select a valid active carton configuration' });
+      items.push({ cartonId: carton.id, name: carton.name, unit: 'Carton', quantity, unitPrice: Number(carton.price) });
+    } else {
+      const product = db.products.find(entry => entry.id === input.productId && !entry.archivedAt);
+      if (!product) return res.status(400).json({ error: 'Select a valid active product' });
+      items.push({ productId: product.id, name: product.name, size: product.size || '', unit: 'Pack', quantity, unitPrice: Number(saleType === 'WHOLESALE' ? product.wholesale_price : product.retail_price) });
+    }
+  }
+  const subtotal = items.reduce((sum, item) => sum + item.quantity * item.unitPrice, 0);
+  const discount = Number(req.body.discount ?? order.discount ?? 0);
+  const deliveryCharge = Number(req.body.deliveryCharge ?? order.deliveryCharge ?? 0);
+  if (!Number.isFinite(discount) || discount < 0 || discount > subtotal || !Number.isFinite(deliveryCharge) || deliveryCharge < 0) {
+    return res.status(400).json({ error: 'Discount or delivery charge is invalid' });
+  }
+  Object.assign(order, {
+    customerId: customerId || null, locationId, source, saleType, items, subtotal,
+    discount, deliveryCharge, total: subtotal - discount + deliveryCharge,
+    assignedEmployeeId, deliveryDetails: String(req.body.deliveryDetails ?? order.deliveryDetails ?? '').trim(),
+    notes: String(req.body.notes ?? order.notes ?? '').trim(), updated_at: new Date().toISOString()
+  });
+  logOrder(order, req, 'Order details edited');
+  save(); audit(req, 'ORDER_UPDATED', order.order_number);
+  res.json(order);
+});
 app.patch('/api/orders/:id/status', (req, res) => {
   const order = db.orders.find(o => o.id === req.params.id);
   if (!order) return res.status(404).json({ error: 'Order not found' });
+  if (order.archivedAt) return res.status(409).json({ error: 'Archived orders cannot be changed; restore the order first' });
   if (!canAccessLocation(req.user, order.locationId)) return res.status(403).json({ error: 'You do not have access to this order' });
   const status = String(req.body.status || '');
   if (!orderStatuses.includes(status)) return res.status(400).json({ error: 'Invalid order status' });
@@ -1168,15 +1433,18 @@ app.patch('/api/orders/:id/status', (req, res) => {
 app.post('/api/orders/:id/payments', (req, res) => {
   const order = db.orders.find(o => o.id === req.params.id);
   if (!order) return res.status(404).json({ error: 'Order not found' });
+  if (order.archivedAt) return res.status(409).json({ error: 'Archived orders cannot receive payments; restore the order first' });
   if (!canAccessLocation(req.user, order.locationId)) return res.status(403).json({ error: 'You do not have access to this order' });
   if (order.status === 'Cancelled') return res.status(409).json({ error: 'Cancelled orders cannot receive payments' });
   const method = paymentMethod(req.body.method);
   const amount = Number(req.body.amount);
   if (!method || !Number.isFinite(amount) || amount <= 0) return res.status(400).json({ error: 'Choose an active payment method and enter a positive amount' });
   if (method.name.toLowerCase() === 'credit') return res.status(400).json({ error: 'Credit allocations must be authorized at POS' });
+  const referenceCode = paymentReference(req.body, method.name);
+  if (referenceCode === null) return res.status(400).json({ error: `${method.name} confirmation code is required` });
   const outstanding = Number(order.total) - Number(order.amount_paid || 0);
   if (amount > outstanding) return res.status(400).json({ error: 'Payment exceeds the outstanding order balance' });
-  order.payments.push({ method: method.name, amount, verificationStatus: 'manually_recorded', recordedBy: req.user.id, recordedAt: new Date().toISOString() });
+  order.payments.push({ method: method.name, amount, referenceCode, verificationStatus: 'manually_recorded', recordedBy: req.user.id, recordedAt: new Date().toISOString() });
   order.amount_paid = Number(order.amount_paid || 0) + amount;
   order.payment_status = order.amount_paid >= order.total ? 'Paid' : 'Partially paid';
   if (order.payment_status === 'Paid' && ['New', 'Pending confirmation', 'Awaiting payment', 'Partially paid'].includes(order.status)) order.status = 'Paid';
@@ -1203,11 +1471,97 @@ app.get('/api/dashboard', (req, res) => {
   res.json({ totalPacks, lowStockCount, salesTrend, sales: { today_sales: todaySales.reduce((sum, s) => sum + s.total, 0), today_transactions: todaySales.length }, orderStatuses: ['New', 'Processing', 'Completed'].map(status => ({ status, count: orders.filter(o => o.status === status).length })) });
 });
 
-app.get('/api/expenses', (req, res) => res.json(db.expenses));
+app.get('/api/accounting', (req, res) => {
+  const { from, to } = req.query;
+  const validDate = value => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(value || ''))) return false;
+    const parsed = new Date(`${value}T12:00:00.000Z`);
+    return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+  };
+  if (!validDate(from) || !validDate(to) || from > to) {
+    return res.status(400).json({ error: 'Select a valid start and end date; the start date must not be after the end date' });
+  }
+  const inPeriod = value => {
+    const date = String(value || '').slice(0, 10);
+    return /^\d{4}-\d{2}-\d{2}$/.test(date) && date >= from && date <= to;
+  };
+  const sales = locationScope(req.user)(db.sales);
+  const orders = locationScope(req.user)(db.orders);
+  const inventory = locationScope(req.user)(db.inventory);
+  const products = new Map(db.products.map(product => [product.id, product]));
+  const stock = inventory.reduce((totals, row) => {
+    const product = products.get(row.product_id);
+    if (!product || product.archivedAt) return totals;
+    const packs = Number(row.quantity ?? (Number(row.carton_quantity || 0) * PACKS_PER_CARTON + Number(row.loose_pack_quantity || 0)));
+    const cartons = Number(row.carton_quantity || 0);
+    totals.cartons += cartons;
+    totals.packs += packs;
+    totals.retailValue += packs * Number(product.retail_price || 0);
+    totals.wholesaleValue += packs * Number(product.wholesale_price || 0);
+    return totals;
+  }, { cartons: 0, packs: 0, retailValue: 0, wholesaleValue: 0 });
+
+  const completedSales = sales.filter(sale => sale.status === 'Completed' && inPeriod(sale.created_at));
+  const completedOrders = orders.filter(order => order.status === 'Completed' && inPeriod(order.created_at));
+  const revenue = completedSales.reduce((sum, sale) => sum + Number(sale.total || 0), 0)
+    + completedOrders.reduce((sum, order) => sum + Number(order.total || 0), 0);
+  let collected = 0;
+  const addCollections = records => {
+    for (const record of records) {
+      const entries = Array.isArray(record.payments) ? record.payments : [];
+      if (entries.length) {
+        for (const payment of entries) {
+          if (String(payment.method || '').trim().toLowerCase() === 'credit') continue;
+          if (inPeriod(payment.recordedAt || payment.recorded_at || record.created_at)) collected += Number(payment.amount || 0);
+        }
+      } else if (inPeriod(record.created_at)) {
+        collected += Number(record.amountPaid ?? record.amount_paid ?? 0);
+      }
+    }
+  };
+  addCollections(sales);
+  addCollections(orders);
+
+  const accessibleLocations = new Set(db.locations.filter(location => canAccessLocation(req.user, location.id)).map(location => location.id));
+  const refunds = db.refunds.filter(refund => {
+    const returned = db.returns.find(entry => entry.id === refund.returnId);
+    return returned && accessibleLocations.has(returned.locationId) && refund.status === 'Processed' && inPeriod(refund.processed_at);
+  }).reduce((sum, refund) => sum + Number(refund.amount || 0), 0);
+  const salesReceivable = sales.reduce((sum, sale) => sum + Math.max(0, Number(sale.balanceDue || 0)), 0);
+  const orderReceivable = orders.filter(order => order.status !== 'Cancelled')
+    .reduce((sum, order) => sum + Math.max(0, Number(order.total || 0) - Number(order.amount_paid || 0)), 0);
+  const daily = new Map();
+  for (const sale of completedSales) daily.set(String(sale.created_at).slice(0, 10), (daily.get(String(sale.created_at).slice(0, 10)) || 0) + Number(sale.total || 0));
+  for (const order of completedOrders) daily.set(String(order.created_at).slice(0, 10), (daily.get(String(order.created_at).slice(0, 10)) || 0) + Number(order.total || 0));
+
+  res.json({
+    period: { from, to },
+    stock,
+    sales: { revenue, transactions: completedSales.length + completedOrders.length },
+    payments: { collected, refunds, netCollected: collected - refunds },
+    receivables: { sales: salesReceivable, orders: orderReceivable, total: salesReceivable + orderReceivable },
+    dailySales: [...daily.entries()].sort(([first], [second]) => first.localeCompare(second)).map(([date, amount]) => ({ date, amount }))
+  });
+});
+
+app.get('/api/expenses', (req, res) => res.json(db.expenses.filter(expense => req.query.includeArchived === 'true' || !expense.archivedAt)));
 app.post('/api/expenses', (req, res) => {
-  const expense = { id: id('EXP'), reference: ref('EXP'), category: req.body.category, amount: Number(req.body.amount), description: req.body.description || '', status: 'Pending', expense_date: new Date().toISOString() };
+  const amount = Number(req.body.amount);
+  if (!String(req.body.category || '').trim() || !Number.isFinite(amount) || amount <= 0) return res.status(400).json({ error: 'Expense category and a positive amount are required' });
+  const expense = { id: id('EXP'), reference: ref('EXP'), category: String(req.body.category).trim(), amount, description: String(req.body.description || '').trim(), status: 'Pending', expense_date: new Date().toISOString() };
   db.expenses.push(expense); save(); audit(req, 'EXPENSE_RECORDED', expense.reference);
   res.status(201).json(expense);
+});
+app.patch('/api/expenses/:id', (req, res) => {
+  const expense = db.expenses.find(entry => entry.id === req.params.id);
+  if (!expense) return res.status(404).json({ error: 'Expense not found' });
+  if (expense.status !== 'Pending') return res.status(409).json({ error: 'Only pending expenses can be edited' });
+  const category = String(req.body.category ?? expense.category ?? '').trim();
+  const amount = Number(req.body.amount ?? expense.amount);
+  if (!category || !Number.isFinite(amount) || amount <= 0) return res.status(400).json({ error: 'Expense category and a positive amount are required' });
+  Object.assign(expense, { category, amount, description: String(req.body.description ?? expense.description ?? '').trim(), updated_at: new Date().toISOString() });
+  save(); audit(req, 'EXPENSE_UPDATED', expense.reference);
+  res.json(expense);
 });
 app.get('/api/tasks', (req, res) => {
   const canViewTeamTasks = canManageSettings(req.user) || hasPermission(req.user, 'employees.read');
@@ -1215,6 +1569,7 @@ app.get('/api/tasks', (req, res) => {
     const assignee = db.users.find(user => user.id === task.assignedTo);
     const creator = db.users.find(user => user.id === task.created_by);
     return (canViewTeamTasks || task.assignedTo === req.user.id || task.created_by === req.user.id)
+      && (req.query.includeArchived === 'true' || !task.archivedAt)
       && canAccessLocation(req.user, assignee?.locationId || creator?.locationId);
   });
   res.json(tasks.map(task => ({ ...task, assigned_name: db.users.find(user => user.id === task.assignedTo)?.name })));
@@ -1259,6 +1614,35 @@ app.post('/api/tasks', async (req, res) => {
   }
   res.status(201).json({ task, announcement, emailSent: req.body.sendEmail === true });
 });
+app.patch('/api/tasks/:id', (req, res) => {
+  const task = db.tasks.find(entry => entry.id === req.params.id);
+  if (!task) return res.status(404).json({ error: 'Task not found' });
+  const taskLocationId = db.users.find(user => user.id === task.assignedTo)?.locationId
+    || db.users.find(user => user.id === task.created_by)?.locationId;
+  if (!canAccessLocation(req.user, taskLocationId)) return res.status(403).json({ error: 'You do not have access to this task' });
+  if (![task.created_by, task.assignedTo].includes(req.user.id) && !canManageSettings(req.user)) {
+    return res.status(403).json({ error: 'Only the task creator, assignee, or a manager may edit this task' });
+  }
+  const title = String(req.body.title ?? task.title).trim();
+  const assignedTo = String(req.body.assignedTo ?? task.assignedTo ?? '');
+  const assignee = assignedTo ? db.users.find(user => user.id === assignedTo && user.active !== false && !user.archivedAt) : null;
+  const priority = String(req.body.priority ?? task.priority ?? 'Medium');
+  const status = String(req.body.status ?? task.status ?? 'Pending');
+  const deadline = req.body.deadline === undefined ? task.deadline : req.body.deadline || null;
+  if (!title) return res.status(400).json({ error: 'Task title is required' });
+  if (assignedTo && !assignee) return res.status(400).json({ error: 'Select an active task assignee' });
+  if (assignee && !canAccessLocation(req.user, assignee.locationId)) return res.status(403).json({ error: 'You cannot assign tasks outside your location' });
+  if (!['Low', 'Medium', 'High'].includes(priority)) return res.status(400).json({ error: 'Select a valid task priority' });
+  if (!['Pending', 'In progress', 'Under review', 'Completed'].includes(status)) return res.status(400).json({ error: 'Select a valid task status' });
+  if (deadline && Number.isNaN(new Date(deadline).getTime())) return res.status(400).json({ error: 'Enter a valid task deadline' });
+  Object.assign(task, {
+    title, description: String(req.body.description ?? task.description ?? '').trim(),
+    assignedTo: assignee?.id || null, priority, status, deadline,
+    updated_at: new Date().toISOString()
+  });
+  save(); audit(req, 'TASK_UPDATED', task.id);
+  res.json({ ...task, assigned_name: assignee?.name || '' });
+});
 app.post('/api/tasks/:id/email', async (req, res) => {
   const task = db.tasks.find(entry => entry.id === req.params.id);
   if (!task) return res.status(404).json({ error: 'Task not found' });
@@ -1278,7 +1662,7 @@ app.post('/api/tasks/:id/email', async (req, res) => {
     res.status(502).json({ error: emailError });
   }
 });
-app.get('/api/events', (req, res) => res.json(db.events));
+app.get('/api/events', (req, res) => res.json(db.events.filter(event => req.query.includeArchived === 'true' || !event.archivedAt)));
 app.post('/api/events', (req, res) => {
   const title = String(req.body.title || '').trim();
   const startAt = new Date(req.body.startAt);
@@ -1319,10 +1703,12 @@ app.delete('/api/events/:id', (req, res) => {
   if (index < 0) return res.status(404).json({ error: 'Calendar event not found' });
   const event = db.events[index];
   if (event.created_by !== req.user.id && !canManageSettings(req.user)) return res.status(403).json({ error: 'Only the event organizer or a system administrator may cancel this event' });
-  db.events.splice(index, 1); save(); audit(req, 'EVENT_CANCELLED', event.id);
-  res.status(204).end();
+  event.archivedAt = new Date().toISOString();
+  event.archivedBy = req.user.id;
+  save(); audit(req, 'EVENT_ARCHIVED', event.id);
+  res.json(event);
 });
-app.get('/api/announcements', (req, res) => res.json(db.announcements.map(announcement => ({
+app.get('/api/announcements', (req, res) => res.json(db.announcements.filter(announcement => req.query.includeArchived === 'true' || !announcement.archivedAt).map(announcement => ({
   ...announcement,
   replies: Array.isArray(announcement.replies) ? announcement.replies : []
 }))));
@@ -1337,8 +1723,7 @@ app.post('/api/announcements', (req, res) => {
 app.patch('/api/announcements/:id', (req, res) => {
   const announcement = db.announcements.find(entry => entry.id === req.params.id);
   if (!announcement) return res.status(404).json({ error: 'Announcement not found' });
-  const createdAt = new Date(announcement.published_at).getTime();
-  if (announcement.published_by !== req.user.id || !Number.isFinite(createdAt) || Date.now() - createdAt > 10 * 60 * 1000) return res.status(403).json({ error: 'Only the author can edit an announcement within 10 minutes of publishing' });
+  if (announcement.published_by !== req.user.id && !canManageSettings(req.user)) return res.status(403).json({ error: 'Only the announcement author or a manager may edit it' });
   const title = String(req.body.title ?? announcement.title).trim();
   const body = String(req.body.body ?? announcement.body).trim();
   if (!title || !body) return res.status(400).json({ error: 'Announcement title and message are required' });
@@ -1367,8 +1752,7 @@ app.patch('/api/announcements/:id/replies/:replyId', (req, res) => {
   if (!announcement) return res.status(404).json({ error: 'Announcement not found' });
   const reply = (announcement.replies || []).find(entry => entry.id === req.params.replyId);
   if (!reply) return res.status(404).json({ error: 'Reply not found' });
-  const createdAt = new Date(reply.createdAt).getTime();
-  if (reply.authorId !== req.user.id || !Number.isFinite(createdAt) || Date.now() - createdAt > 10 * 60 * 1000) return res.status(403).json({ error: 'Only the author can edit a reply within 10 minutes of posting' });
+  if (reply.authorId !== req.user.id) return res.status(403).json({ error: 'Only the author can edit this reply' });
   const body = String(req.body.body || '').trim();
   if (!body) return res.status(400).json({ error: 'Reply cannot be empty' });
   Object.assign(reply, { body, editedAt: new Date().toISOString() });
@@ -1378,7 +1762,7 @@ app.patch('/api/announcements/:id/replies/:replyId', (req, res) => {
 
 app.post('/api/documents', upload.single('file'), async (req, res, next) => {
   if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
-  const document = { filename: req.file.filename, originalName: req.file.originalname, mimetype: req.file.mimetype, size: req.file.size, path: `/api/documents/${req.file.filename}`, uploadedAt: new Date().toISOString() };
+  const document = { filename: req.file.filename, originalName: req.file.originalname, mimetype: req.file.mimetype, size: req.file.size, path: `/api/documents/${req.file.filename}`, uploadedAt: new Date().toISOString(), uploadedBy: req.user.id };
   try {
     if (database) {
       const content = await fs.promises.readFile(req.file.path);
@@ -1401,7 +1785,20 @@ app.post('/api/documents', upload.single('file'), async (req, res, next) => {
     return next(error);
   }
 });
-app.get('/api/documents', (req, res) => res.json(db.documents));
+app.get('/api/documents', (req, res) => res.json(db.documents.filter(document => req.query.includeArchived === 'true' || !document.archivedAt)));
+app.patch('/api/documents/:filename', (req, res) => {
+  const document = db.documents.find(entry => entry.filename === req.params.filename);
+  if (!document) return res.status(404).json({ error: 'Document not found' });
+  if (document.uploadedBy && document.uploadedBy !== req.user.id && !canManageSettings(req.user)) {
+    return res.status(403).json({ error: 'Only the document uploader or a manager may rename this file' });
+  }
+  const originalName = String(req.body.originalName ?? document.originalName).trim();
+  if (!originalName) return res.status(400).json({ error: 'Document name is required' });
+  document.originalName = originalName;
+  document.updatedAt = new Date().toISOString();
+  save(); audit(req, 'DOCUMENT_RENAMED', document.filename, { originalName });
+  res.json(document);
+});
 app.get('/api/documents/:filename', async (req, res, next) => {
   const document = db.documents.find(entry => entry.filename === req.params.filename);
   if (!document) return res.status(404).json({ error: 'Document not found' });
@@ -1643,11 +2040,23 @@ app.post('/api/customer-pricing', (req, res) => {
   res.status(201).json(price);
 });
 
-app.get('/api/projects', (req, res) => res.json(db.projects));
+app.get('/api/projects', (req, res) => res.json(db.projects.filter(project => req.query.includeArchived === 'true' || !project.archivedAt)));
 app.post('/api/projects', (req, res) => {
   const project = { id: id('PRJ'), name: req.body.name, description: req.body.description || '', start_date: req.body.startDate || null, end_date: req.body.endDate || null, status: 'Active', members: [] };
   db.projects.push(project); save(); audit(req, 'PROJECT_CREATED', project.id);
   res.status(201).json(project);
+});
+app.patch('/api/projects/:id', (req, res) => {
+  const project = db.projects.find(entry => entry.id === req.params.id);
+  if (!project) return res.status(404).json({ error: 'Project not found' });
+  const name = String(req.body.name ?? project.name).trim();
+  const startDate = req.body.startDate ?? project.start_date ?? null;
+  const endDate = req.body.endDate ?? project.end_date ?? null;
+  if (!name) return res.status(400).json({ error: 'Project name is required' });
+  if (startDate && endDate && new Date(endDate) < new Date(startDate)) return res.status(400).json({ error: 'Project end date cannot be before its start date' });
+  Object.assign(project, { name, description: String(req.body.description ?? project.description ?? '').trim(), start_date: startDate, end_date: endDate, status: String(req.body.status ?? project.status ?? 'Active') });
+  save(); audit(req, 'PROJECT_UPDATED', project.id);
+  res.json(project);
 });
 app.post('/api/projects/:id/assign', (req, res) => {
   const project = db.projects.find(p => p.id === req.params.id);

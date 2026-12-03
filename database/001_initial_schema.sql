@@ -88,10 +88,15 @@ CREATE TABLE IF NOT EXISTS customers (
   phone VARCHAR(30),
   email VARCHAR(255),
   address TEXT,
+  shop_name VARCHAR(150),
+  contact_person_name VARCHAR(150),
   credit_limit NUMERIC(12,2) NOT NULL DEFAULT 0 CHECK (credit_limit >= 0),
   active BOOLEAN NOT NULL DEFAULT TRUE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS shop_name VARCHAR(150);
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS contact_person_name VARCHAR(150);
 
 CREATE TABLE IF NOT EXISTS payment_methods (
   id TEXT PRIMARY KEY,
@@ -140,8 +145,15 @@ CREATE TABLE IF NOT EXISTS sales (
   balance_due NUMERIC(12,2) NOT NULL DEFAULT 0 CHECK (balance_due >= 0),
   payment_status VARCHAR(30) NOT NULL,
   status VARCHAR(30) NOT NULL,
+  legacy_quantity INTEGER,
+  legacy_import_key TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE sales ADD COLUMN IF NOT EXISTS legacy_quantity INTEGER;
+ALTER TABLE sales ADD COLUMN IF NOT EXISTS legacy_import_key TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sales_legacy_import_key
+  ON sales(legacy_import_key) WHERE legacy_import_key IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS sale_items (
   id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -159,11 +171,14 @@ CREATE TABLE IF NOT EXISTS sale_payments (
   payment_method_id TEXT REFERENCES payment_methods(id),
   method_name VARCHAR(100) NOT NULL,
   amount NUMERIC(12,2) NOT NULL CHECK (amount > 0),
+  reference_code VARCHAR(150),
   verification_status VARCHAR(30) NOT NULL DEFAULT 'manually_recorded',
   recorded_by TEXT REFERENCES users(id),
   cashier_session_id TEXT REFERENCES cashier_sessions(id),
   recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE sale_payments ADD COLUMN IF NOT EXISTS reference_code VARCHAR(150);
 
 CREATE TABLE IF NOT EXISTS stock_transfers (
   id TEXT PRIMARY KEY,
@@ -223,10 +238,13 @@ CREATE TABLE IF NOT EXISTS order_payments (
   payment_method_id TEXT REFERENCES payment_methods(id),
   method_name VARCHAR(100) NOT NULL,
   amount NUMERIC(12,2) NOT NULL CHECK (amount > 0),
+  reference_code VARCHAR(150),
   verification_status VARCHAR(30) NOT NULL,
   recorded_by TEXT REFERENCES users(id),
   recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE order_payments ADD COLUMN IF NOT EXISTS reference_code VARCHAR(150);
 
 CREATE TABLE IF NOT EXISTS order_history (
   id TEXT PRIMARY KEY,

@@ -50,9 +50,9 @@ try {
       [x.location_id, x.product_id, x.quantity, x.reserved_quantity || 0, cartonQuantity, loosePackQuantity, reservedCartons, reservedPacks, x.reorder_level || 0]);
   }
   for (const x of db.customers || []) {
-    await insert(`INSERT INTO customers (id,name,phone,email,address,credit_limit) VALUES ($1,$2,$3,$4,$5,$6)
-      ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name,phone=EXCLUDED.phone,email=EXCLUDED.email,address=EXCLUDED.address,credit_limit=EXCLUDED.credit_limit`,
-      [x.id, x.name, x.phone || null, x.email || null, x.address || null, x.credit_limit || 0]);
+    await insert(`INSERT INTO customers (id,name,phone,email,address,shop_name,contact_person_name,credit_limit) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+      ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name,phone=EXCLUDED.phone,email=EXCLUDED.email,address=EXCLUDED.address,shop_name=EXCLUDED.shop_name,contact_person_name=EXCLUDED.contact_person_name,credit_limit=EXCLUDED.credit_limit`,
+      [x.id, x.name, x.phone || null, x.email || null, x.address || null, x.shop_name || x.business_name || null, x.contact_person_name || null, x.credit_limit || 0]);
   }
   for (const x of db.paymentMethods || []) {
     await insert(`INSERT INTO payment_methods (id,name,active) VALUES ($1,$2,$3)
@@ -64,19 +64,20 @@ try {
       [x.id, x.cashierId, x.locationId, x.openingCash || 0, toTimestamp(x.openedAt), x.status]);
   }
   for (const x of db.sales || []) {
-    await insert(`INSERT INTO sales (id,receipt_number,location_id,customer_id,cashier_id,cashier_session_id,sale_type,discount,subtotal,total,amount_paid,balance_due,payment_status,status,created_at)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+    await insert(`INSERT INTO sales (id,receipt_number,location_id,customer_id,cashier_id,cashier_session_id,sale_type,discount,subtotal,total,amount_paid,balance_due,payment_status,status,legacy_quantity,legacy_import_key,created_at)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
       ON CONFLICT (id) DO NOTHING`,
-      [x.id, x.receipt_number, x.locationId, x.customerId || null, x.cashierId, x.cashierSessionId || null, x.saleType, x.discount || 0, x.subtotal, x.total, x.amountPaid || 0, x.balanceDue || 0, x.paymentStatus, x.status, toTimestamp(x.created_at)]);
+      [x.id, x.receipt_number, x.locationId, x.customerId || null, x.cashierId, x.cashierSessionId || null, x.saleType, x.discount || 0, x.subtotal, x.total, x.amountPaid || 0, x.balanceDue || 0, x.paymentStatus, x.status, x.legacyQuantity || null, x.legacyImportKey || null, toTimestamp(x.created_at)]);
     for (const item of x.items || []) {
+      if (!item.productId && !item.cartonId) continue;
       await insert(`INSERT INTO sale_items (sale_id,product_id,carton_id,quantity,unit_price) VALUES ($1,$2,$3,$4,$5)`,
         [x.id, item.productId || null, item.cartonId || null, item.quantity, item.unitPrice]);
     }
     for (const p of x.payments || []) {
       const method = (db.paymentMethods || []).find(m => m.name === p.method);
-      await insert(`INSERT INTO sale_payments (sale_id,payment_method_id,method_name,amount,verification_status,recorded_by,cashier_session_id,recorded_at)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-        [x.id, method?.id || null, p.method, p.amount, p.verificationStatus || 'manually_recorded', p.recordedBy || null, p.cashierSessionId || null, toTimestamp(p.recordedAt)]);
+      await insert(`INSERT INTO sale_payments (sale_id,payment_method_id,method_name,amount,reference_code,verification_status,recorded_by,cashier_session_id,recorded_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+        [x.id, method?.id || null, p.method, p.amount, p.referenceCode || null, p.verificationStatus || 'manually_recorded', p.recordedBy || null, p.cashierSessionId || null, toTimestamp(p.recordedAt)]);
     }
   }
   for (const x of db.orders || []) {
