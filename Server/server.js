@@ -14,21 +14,16 @@ import { parseLegacyCustomerSalesCsv } from './legacy-customer-import.js';
 import { findDuplicateCustomer } from './customer-identity.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const dataFile = process.env.DREAMS_DATA_FILE || path.join(__dirname, 'data.json');
-const uploadDir = path.resolve(__dirname, '..', 'uploads');
+const legacyUploadDir = path.resolve(__dirname, '..', 'uploads');
 const distDir = path.resolve(__dirname, '..', 'dist');
 const { Pool } = pg;
-const hostedDeployment = process.env.NODE_ENV === 'production' || process.env.RENDER === 'true' || Boolean(process.env.RENDER_SERVICE_ID);
-if (hostedDeployment && !process.env.DATABASE_URL) {
-  throw new Error('DATABASE_URL is required in production so business data is stored durably.');
+if (!process.env.DATABASE_URL) {
+  throw new Error('DATABASE_URL is required. Business records and uploaded documents are stored in PostgreSQL.');
 }
-const database = process.env.DATABASE_URL
-  ? new Pool({ connectionString: process.env.DATABASE_URL, connectionTimeoutMillis: 10000 })
-  : null;
-database?.on('error', error => console.error('Database pool error:', error));
-fs.mkdirSync(uploadDir, { recursive: true });
+const database = new Pool({ connectionString: process.env.DATABASE_URL, connectionTimeoutMillis: 10000 });
+database.on('error', error => console.error('Database pool error:', error));
 const upload = multer({
-  dest: uploadDir,
+  storage: multer.memoryStorage(),
   limits: { fileSize: 10 * 1024 * 1024 },
   fileFilter: (req, file, cb) => {
     const allowed = ['application/pdf', 'image/jpeg', 'image/png', 'text/plain', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'];
@@ -61,30 +56,28 @@ function defaultPaymentMethods() {
   ];
 }
 
-let db = fs.existsSync(dataFile) ? JSON.parse(fs.readFileSync(dataFile, 'utf8')) : seed();
-if (database) {
-  await database.query(`CREATE TABLE IF NOT EXISTS dreams_runtime_state (
-    id SMALLINT PRIMARY KEY CHECK (id = 1),
-    state JSONB NOT NULL,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-  )`);
-  await database.query(`CREATE TABLE IF NOT EXISTS dreams_runtime_files (
-    filename TEXT PRIMARY KEY,
-    content BYTEA NOT NULL,
-    content_type TEXT NOT NULL,
-    original_name TEXT NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-  )`);
-  let stored = await database.query('SELECT state FROM dreams_runtime_state WHERE id = 1');
-  if (!stored.rowCount) {
-    await database.query(
-      'INSERT INTO dreams_runtime_state (id, state) VALUES (1, $1::jsonb) ON CONFLICT (id) DO NOTHING',
-      [JSON.stringify(db)]
-    );
-    stored = await database.query('SELECT state FROM dreams_runtime_state WHERE id = 1');
-  }
-  db = stored.rows[0].state;
+let db = seed();
+await database.query(`CREATE TABLE IF NOT EXISTS dreams_runtime_state (
+  id SMALLINT PRIMARY KEY CHECK (id = 1),
+  state JSONB NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+ )`);
+await database.query(`CREATE TABLE IF NOT EXISTS dreams_runtime_files (
+  filename TEXT PRIMARY KEY,
+  content BYTEA NOT NULL,
+  content_type TEXT NOT NULL,
+  original_name TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+)`);
+let stored = await database.query('SELECT state FROM dreams_runtime_state WHERE id = 1');
+if (!stored.rowCount) {
+  await database.query(
+    'INSERT INTO dreams_runtime_state (id, state) VALUES (1, $1::jsonb) ON CONFLICT (id) DO NOTHING',
+    [JSON.stringify(db)]
+  );
+  stored = await database.query('SELECT state FROM dreams_runtime_state WHERE id = 1');
 }
+db = stored.rows[0].state;
 if (!Array.isArray(db.paymentMethods)) db.paymentMethods = [];
 for (const key of ['rolePermissions', 'events', 'announcements', 'tasks', 'locations', 'products', 'cartons', 'users', 'documents']) {
   if (!Array.isArray(db[key])) db[key] = [];
@@ -99,23 +92,13 @@ let saveQueue = Promise.resolve();
 let latestSave = saveQueue;
 function save() {
   const snapshot = JSON.stringify(db);
-  if (database) {
-    const write = saveQueue.catch(() => {}).then(() => database.query(
-      `INSERT INTO dreams_runtime_state (id, state, updated_at) VALUES (1, $1::jsonb, NOW())
-       ON CONFLICT (id) DO UPDATE SET state = EXCLUDED.state, updated_at = EXCLUDED.updated_at`,
-      [snapshot]
-    ));
-    saveQueue = write;
-    latestSave = write;
-  } else {
-    try {
-      fs.writeFileSync(dataFile, JSON.stringify(JSON.parse(snapshot), null, 2));
-      latestSave = Promise.resolve();
-    } catch (error) {
-      latestSave = Promise.reject(error);
-    }
-    saveQueue = latestSave;
-  }
+  const write = saveQueue.catch(() => {}).then(() => database.query(
+    `INSERT INTO dreams_runtime_state (id, state, updated_at) VALUES (1, $1::jsonb, NOW())
+     ON CONFLICT (id) DO UPDATE SET state = EXCLUDED.state, updated_at = EXCLUDED.updated_at`,
+    [snapshot]
+  ));
+  saveQueue = write;
+  latestSave = write;
   latestSave.catch(error => console.error('Failed to persist business data:', error));
   return latestSave;
 }
@@ -139,30 +122,37 @@ for (const row of db.inventory || []) {
   }
   syncInventory(row);
 }
-if (database && Array.isArray(db.documents)) {
+if (Array.isArray(db.documents)) {
   let migratedDocuments = false;
+  const legacyFilesToRemove = [];
   for (const document of db.documents) {
-    if (document.storage === 'database' || !document.filename) continue;
-    const filePath = path.join(uploadDir, path.basename(document.filename));
+    if (!document.filename) continue;
+    const storedFile = await database.query('SELECT 1 FROM dreams_runtime_files WHERE filename = $1', [document.filename]);
+    if (storedFile.rowCount) {
+      if (document.storage !== 'database') {
+        document.storage = 'database';
+        migratedDocuments = true;
+      }
+      continue;
+    }
+    const filePath = path.join(legacyUploadDir, path.basename(document.filename));
     if (fs.existsSync(filePath)) {
       const content = await fs.promises.readFile(filePath);
       await database.query(
-        'INSERT INTO dreams_runtime_files (filename, content, content_type, original_name) VALUES ($1, $2, $3, $4) ON CONFLICT (filename) DO NOTHING',
+        'INSERT INTO dreams_runtime_files (filename, content, content_type, original_name) VALUES ($1, $2, $3, $4)',
         [document.filename, content, document.mimetype || 'application/octet-stream', document.originalName || document.filename]
       );
       document.storage = 'database';
       migratedDocuments = true;
+      legacyFilesToRemove.push(filePath);
     } else {
-      const storedFile = await database.query('SELECT 1 FROM dreams_runtime_files WHERE filename = $1', [document.filename]);
-      if (storedFile.rowCount) {
-        document.storage = 'database';
-        migratedDocuments = true;
-      }
+      throw new Error(`Uploaded document "${document.originalName || document.filename}" is missing from PostgreSQL and legacy storage.`);
     }
   }
   if (migratedDocuments) {
     await database.query('UPDATE dreams_runtime_state SET state = $1::jsonb, updated_at = NOW() WHERE id = 1', [JSON.stringify(db)]);
   }
+  for (const filePath of legacyFilesToRemove) await fs.promises.unlink(filePath);
 }
 function inventoryRow(locationId, productId) {
   return db.inventory.find(row => row.location_id === locationId && row.product_id === productId);
@@ -611,10 +601,7 @@ app.post('/api/admin/reset-data', async (req, res, next) => {
   save();
 
   try {
-    if (database) await database.query('DELETE FROM dreams_runtime_files');
-    for (const entry of fs.readdirSync(uploadDir, { withFileTypes: true })) {
-      if (entry.isFile()) fs.unlinkSync(path.join(uploadDir, entry.name));
-    }
+    await database.query('DELETE FROM dreams_runtime_files');
   } catch (error) {
     return next(error);
   }
@@ -1809,26 +1796,16 @@ app.patch('/api/announcements/:id/replies/:replyId', (req, res) => {
 
 app.post('/api/documents', upload.single('file'), async (req, res, next) => {
   if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
-  const document = { filename: req.file.filename, originalName: req.file.originalname, mimetype: req.file.mimetype, size: req.file.size, path: `/api/documents/${req.file.filename}`, uploadedAt: new Date().toISOString(), uploadedBy: req.user.id };
+  const filename = `${randomBytes(16).toString('hex')}${path.extname(req.file.originalname).toLowerCase()}`;
+  const document = { filename, originalName: req.file.originalname, mimetype: req.file.mimetype, size: req.file.size, path: `/api/documents/${filename}`, uploadedAt: new Date().toISOString(), uploadedBy: req.user.id, storage: 'database' };
   try {
-    if (database) {
-      const content = await fs.promises.readFile(req.file.path);
-      await database.query(
-        'INSERT INTO dreams_runtime_files (filename, content, content_type, original_name) VALUES ($1, $2, $3, $4)',
-        [document.filename, content, document.mimetype, document.originalName]
-      );
-      await fs.promises.unlink(req.file.path);
-      document.storage = 'database';
-    } else {
-      document.storage = 'local';
-    }
+    await database.query(
+      'INSERT INTO dreams_runtime_files (filename, content, content_type, original_name) VALUES ($1, $2, $3, $4)',
+      [document.filename, req.file.buffer, document.mimetype, document.originalName]
+    );
     db.documents.push(document); save(); audit(req, 'DOCUMENT_UPLOADED', document.filename);
     res.status(201).json(document);
   } catch (error) {
-    if (fs.existsSync(req.file.path)) {
-      try { await fs.promises.unlink(req.file.path); }
-      catch (cleanupError) { console.error('Failed to remove temporary upload:', cleanupError); }
-    }
     return next(error);
   }
 });
@@ -1849,18 +1826,15 @@ app.patch('/api/documents/:filename', (req, res) => {
 app.get('/api/documents/:filename', async (req, res, next) => {
   const document = db.documents.find(entry => entry.filename === req.params.filename);
   if (!document) return res.status(404).json({ error: 'Document not found' });
-  if (document.storage === 'database') {
-    try {
-      const result = await database.query('SELECT content, content_type FROM dreams_runtime_files WHERE filename = $1', [document.filename]);
-      if (!result.rowCount) return res.status(404).json({ error: 'Document file not found in persistent storage' });
-      res.attachment(document.originalName);
-      res.type(result.rows[0].content_type);
-      return res.send(result.rows[0].content);
-    } catch (error) {
-      return next(error);
-    }
+  try {
+    const result = await database.query('SELECT content, content_type FROM dreams_runtime_files WHERE filename = $1', [document.filename]);
+    if (!result.rowCount) return res.status(404).json({ error: 'Document file not found in PostgreSQL storage' });
+    res.attachment(document.originalName);
+    res.type(result.rows[0].content_type);
+    return res.send(result.rows[0].content);
+  } catch (error) {
+    return next(error);
   }
-  res.download(path.join(uploadDir, document.filename), document.originalName);
 });
 
 app.get('/api/stock-adjustments', (req, res) => res.json(locationScope(req.user)(db.stockAdjustments).map(a => ({ ...a, location_name: db.locations.find(l => l.id === a.locationId)?.name }))));
@@ -2196,13 +2170,11 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
         console.error('Failed to flush business data during shutdown:', saveError);
         process.exitCode = 1;
       }
-      if (database) {
-        try {
-          await database.end();
-        } catch (databaseError) {
-          console.error('Failed to close the database pool cleanly:', databaseError);
-          process.exitCode = 1;
-        }
+      try {
+        await database.end();
+      } catch (databaseError) {
+        console.error('Failed to close the database pool cleanly:', databaseError);
+        process.exitCode = 1;
       }
     });
   });
