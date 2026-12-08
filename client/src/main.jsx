@@ -471,7 +471,7 @@ function Accounting(){
       </div>
       <div className="dashboard-grid accounting-lower">
         <section className="card chart-card"><header><div><h3>Sales revenue trend</h3><p>Completed sales and orders by transaction date</p></div></header>
-          {data.dailySales.length?<ResponsiveContainer width="100%" height={280}><AreaChart data={data.dailySales}><defs><linearGradient id="accountingSales" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="#b28a3e" stopOpacity={0.35}/><stop offset="95%" stopColor="#b28a3e" stopOpacity={0}/></linearGradient></defs><CartesianGrid strokeDasharray="3 3" vertical={false}/><XAxis dataKey="date"/><YAxis/><Tooltip formatter={value=>money(value)}/><Area type="monotone" dataKey="amount" name="Revenue" stroke="#642441" strokeWidth={3} fill="url(#accountingSales)"/></AreaChart></ResponsiveContainer>:<EmptyTable title="No completed sales in this period"/>}
+          {data.dailySales.length?<Suspense fallback={<div className="chart-loading">Loading chart…</div>}><SalesTrendChart data={data.dailySales} xDataKey="date" yDataKey="amount" seriesName="Revenue" valueFormatter={value=>money(value)}/></Suspense>:<EmptyTable title="No completed sales in this period"/>}
         </section>
         <section className="card accounting-breakdown"><header><div><h3>Receivables breakdown</h3><p>Current unpaid balances</p></div></header>
           <div><span>POS sales outstanding</span><strong>{money(data.receivables.sales)}</strong></div>

@@ -1,7 +1,7 @@
 import React from 'react';
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 
-export default function SalesTrendChart({ data }) {
+export default function SalesTrendChart({ data, xDataKey = 'name', yDataKey = 'sales', seriesName, valueFormatter }) {
   return <ResponsiveContainer width="100%" height={260}>
     <AreaChart data={data}>
       <defs>
@@ -11,10 +11,10 @@ export default function SalesTrendChart({ data }) {
         </linearGradient>
       </defs>
       <CartesianGrid strokeDasharray="3 3" vertical={false}/>
-      <XAxis dataKey="name"/>
+      <XAxis dataKey={xDataKey}/>
       <YAxis/>
-      <Tooltip/>
-      <Area type="monotone" dataKey="sales" stroke="#642441" strokeWidth={3} fill="url(#sales)"/>
+      <Tooltip formatter={valueFormatter}/>
+      <Area type="monotone" dataKey={yDataKey} name={seriesName} stroke="#642441" strokeWidth={3} fill="url(#sales)"/>
     </AreaChart>
   </ResponsiveContainer>;
 }
