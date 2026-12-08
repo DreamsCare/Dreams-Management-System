@@ -11,6 +11,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import pg from 'pg';
 import { parseLegacyCustomerSalesCsv } from './legacy-customer-import.js';
+import { findDuplicateCustomer } from './customer-identity.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const dataFile = process.env.DREAMS_DATA_FILE || path.join(__dirname, 'data.json');
@@ -506,6 +507,49 @@ app.get('/api/me', (req, res) => {
   res.json({ id: req.user.id, name: user?.name || '', role: req.user.role, locationId: req.user.locationId || '' });
 });
 app.get('/api/me/permissions', (req, res) => res.json(permissionCatalog.filter(permission => hasPermission(req.user, permission))));
+app.get('/api/search', (req, res) => {
+  const query = String(req.query.q || '').trim().toLocaleLowerCase().slice(0, 100);
+  if (query.length < 2) return res.json([]);
+
+  const results = [];
+  const addMatches = (rows, permission, matches, makeResult) => {
+    const requiredPermissions = Array.isArray(permission) ? permission : [permission];
+    if (!requiredPermissions.some(value => hasPermission(req.user, value))) return;
+    let added = 0;
+    for (const row of rows) {
+      if (matches(row)) {
+        results.push(makeResult(row));
+        added += 1;
+      }
+      if (added >= 8 || results.length >= 30) return;
+    }
+  };
+  const includesQuery = value => String(value || '').toLocaleLowerCase().includes(query);
+
+  addMatches(db.customers.filter(customer => !customer.archivedAt), 'customers.read',
+    customer => [customer.name, customer.customer_number, customer.phone, customer.email, customer.shop_name].some(includesQuery),
+    customer => ({ type: 'Customer', title: customer.name, detail: [customer.customer_number, customer.phone].filter(Boolean).join(' · '), href: `/customers?search=${encodeURIComponent(customer.customer_number)}` }));
+  addMatches(db.products.filter(product => !product.archivedAt), ['inventory.read', 'pos.use'],
+    product => [product.name, product.code, product.size].some(includesQuery),
+    product => ({ type: 'Product', title: product.name, detail: [product.code, product.size].filter(Boolean).join(' · '), href: hasPermission(req.user, 'inventory.read') ? `/inventory?search=${encodeURIComponent(product.code)}` : `/pos?search=${encodeURIComponent(product.code)}` }));
+  addMatches(locationScope(req.user)(db.orders).filter(order => !order.archivedAt), 'orders.read',
+    order => [order.order_number, db.customers.find(customer => customer.id === order.customerId)?.name, order.source, order.status].some(includesQuery),
+    order => ({ type: 'Order', title: order.order_number, detail: db.customers.find(customer => customer.id === order.customerId)?.name || order.source || '', href: `/orders?search=${encodeURIComponent(order.order_number)}` }));
+
+  const receiptPermission = ['receipts.read', 'pos.use', 'reports.read']
+    .some(permission => hasPermission(req.user, permission));
+  if (receiptPermission) {
+    addMatches(locationScope(req.user)(db.sales), ['receipts.read', 'pos.use', 'reports.read', 'finance.read'],
+      sale => [sale.receipt_number, sale.customer_name, sale.customerName].some(includesQuery),
+      sale => ({
+        type: 'Receipt',
+        title: sale.receipt_number,
+        detail: sale.customer_name || sale.customerName || 'Walk-in customer',
+        href: hasPermission(req.user, 'receipts.read') ? `/receipts?search=${encodeURIComponent(sale.receipt_number)}` : hasPermission(req.user, 'pos.use') ? '/pos' : `/reports?search=${encodeURIComponent(sale.receipt_number)}`
+      }));
+  }
+  res.json(results.slice(0, 30));
+});
 app.use('/api', (req, res, next) => {
   const method = req.method;
   const route = req.path;
@@ -797,8 +841,10 @@ app.patch('/api/cartons/:id', (req, res) => {
 
 app.get('/api/customers', (req, res) => res.json(db.customers.filter(customer => req.query.includeArchived === 'true' || !customer.archivedAt)));
 app.post('/api/customers', (req, res) => {
-  const customer = { id: id('CUS'), customer_number: `CUS-${String(db.customers.length + 1).padStart(5, '0')}`, name: req.body.name, business_name: req.body.businessName || '', shop_name: req.body.shopName || req.body.businessName || '', contact_person_name: req.body.contactPersonName || '', phone: req.body.phone || '', email: req.body.email || '', address: req.body.address || '', category: req.body.category || 'Individual retail customer', credit_limit: Number(req.body.creditLimit || 0), active: true };
+  const customer = { id: id('CUS'), customer_number: `CUS-${String(db.customers.length + 1).padStart(5, '0')}`, name: String(req.body.name || '').trim(), business_name: String(req.body.businessName || '').trim(), shop_name: String(req.body.shopName || req.body.businessName || '').trim(), contact_person_name: String(req.body.contactPersonName || '').trim(), phone: String(req.body.phone || '').trim(), email: String(req.body.email || '').trim().toLowerCase(), address: String(req.body.address || '').trim(), category: String(req.body.category || 'Individual retail customer').trim(), credit_limit: Number(req.body.creditLimit || 0), active: true };
   if (!String(customer.name || '').trim() || !Number.isFinite(customer.credit_limit) || customer.credit_limit < 0) return res.status(400).json({ error: 'Customer name and a valid non-negative credit limit are required' });
+  if (customer.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customer.email)) return res.status(400).json({ error: 'Enter a valid email address' });
+  if (findDuplicateCustomer(db.customers, customer)) return res.status(409).json({ error: 'A customer with this phone, email, or name and shop already exists. Search Customers and use the existing record.' });
   db.customers.push(customer); save(); audit(req, 'CUSTOMER_CREATED', customer.customer_number);
   res.status(201).json(customer);
 });
@@ -806,10 +852,19 @@ app.patch('/api/customers/:id', (req, res) => {
   const customer = db.customers.find(entry => entry.id === req.params.id);
   if (!customer) return res.status(404).json({ error: 'Customer not found' });
   const name = String(req.body.name ?? customer.name).trim();
-  const email = String(req.body.email ?? customer.email ?? '').trim();
+  const email = String(req.body.email ?? customer.email ?? '').trim().toLowerCase();
   const creditLimit = Number(req.body.creditLimit ?? customer.credit_limit ?? 0);
   if (!name || !Number.isFinite(creditLimit) || creditLimit < 0) return res.status(400).json({ error: 'Customer name and a valid non-negative credit limit are required' });
   if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ error: 'Enter a valid email address' });
+  const duplicateCandidate = {
+    ...customer,
+    name,
+    email,
+    phone: String(req.body.phone ?? customer.phone ?? '').trim(),
+    shop_name: String(req.body.shopName ?? customer.shop_name ?? customer.business_name ?? '').trim(),
+    business_name: String(req.body.businessName ?? customer.business_name ?? '').trim()
+  };
+  if (findDuplicateCustomer(db.customers, duplicateCandidate, customer.id)) return res.status(409).json({ error: 'A customer with this phone, email, or name and shop already exists. Search Customers and use the existing record.' });
   Object.assign(customer, {
     name, email, phone: String(req.body.phone ?? customer.phone ?? '').trim(),
     address: String(req.body.address ?? customer.address ?? '').trim(),
@@ -875,19 +930,11 @@ app.post('/api/customers/import', (req, res) => {
     validatedRows.push(normalized);
   }
 
-  const phoneKey = value => String(value || '').replace(/\D/g, '');
-  const textKey = value => String(value || '').trim().toLowerCase();
   let customersCreated = 0;
   let salesImported = 0;
   let salesSkipped = 0;
   for (const row of validatedRows) {
-    let customer = row.phone
-      ? db.customers.find(entry => phoneKey(entry.phone) === phoneKey(row.phone))
-      : null;
-    if (!customer) {
-      customer = db.customers.find(entry => textKey(entry.name) === textKey(row.name)
-        && textKey(entry.shop_name || entry.business_name) === textKey(row.shop));
-    }
+    let customer = findDuplicateCustomer(db.customers, { name: row.name, phone: row.phone, shop_name: row.shop });
     if (!customer) {
       customer = {
         id: id('CUS'), customer_number: `CUS-${String(db.customers.length + 1).padStart(5, '0')}`,
@@ -1819,7 +1866,20 @@ app.get('/api/documents/:filename', async (req, res, next) => {
 app.get('/api/stock-adjustments', (req, res) => res.json(locationScope(req.user)(db.stockAdjustments).map(a => ({ ...a, location_name: db.locations.find(l => l.id === a.locationId)?.name }))));
 app.post('/api/stock-adjustments', (req, res) => {
   if (!canAccessLocation(req.user, req.body.locationId)) return res.status(403).json({ error: 'You do not have access to this business location' });
-  const adjustment = { id: id('ADJ'), reference: ref('ADJ'), locationId: req.body.locationId, reason: req.body.reason, items: req.body.items, status: 'Pending', created_at: new Date().toISOString() };
+  if (!db.locations.some(location => location.id === req.body.locationId)) return res.status(400).json({ error: 'Select a valid location' });
+  const reason = String(req.body.reason || '').trim();
+  const items = Array.isArray(req.body.items) ? req.body.items.map(item => ({
+    productId: String(item.productId || '').trim(), newQuantity: Number(item.newQuantity), notes: String(item.notes || '').trim()
+  })) : [];
+  if (!reason || !items.length) return res.status(400).json({ error: 'Enter an adjustment reason and add at least one product' });
+  if (items.some(item => !item.productId || !Number.isInteger(item.newQuantity) || item.newQuantity < 0
+    || !db.products.some(product => product.id === item.productId))) {
+    return res.status(400).json({ error: 'Each item must use a valid product and a non-negative whole-pack quantity' });
+  }
+  if (new Set(items.map(item => item.productId)).size !== items.length) {
+    return res.status(409).json({ error: 'A product can only appear once in a stock adjustment. Update its existing row instead.' });
+  }
+  const adjustment = { id: id('ADJ'), reference: ref('ADJ'), locationId: req.body.locationId, reason, items, status: 'Pending', created_at: new Date().toISOString() };
   db.stockAdjustments.push(adjustment); save(); audit(req, 'STOCK_ADJUSTMENT_CREATED', adjustment.reference);
   res.status(201).json(adjustment);
 });
