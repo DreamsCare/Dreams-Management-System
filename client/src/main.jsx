@@ -1096,6 +1096,45 @@ function App(){
     });
     return()=>{active=false};
   },[user?.id,user?.role]);
+  useEffect(()=>{
+    if(!user||!getToken())return;
+    let active=true;
+    const controller=new AbortController();
+    async function listenForDatabaseDeletions(){
+      while(active){
+        try{
+          const response=await fetch(`${API}/database/changes`,{
+            headers:{Authorization:`Bearer ${getToken()}`},
+            signal:controller.signal
+          });
+          if(!response.ok)throw new Error(`Database change stream failed (${response.status})`);
+          if(!response.body)throw new Error('Database change stream is not supported by this browser');
+          const reader=response.body.getReader();
+          const decoder=new TextDecoder();
+          let buffer='';
+          while(active){
+            const {value,done}=await reader.read();
+            if(done)break;
+            buffer+=decoder.decode(value,{stream:true});
+            const events=buffer.split(/\r?\n\r?\n/);
+            buffer=events.pop()||'';
+            for(const event of events){
+              if(event.split(/\r?\n/).some(line=>line.trim()==='event: deletion')){
+                window.location.reload();
+                return;
+              }
+            }
+          }
+        }catch(error){
+          if(!active||error.name==='AbortError')return;
+          console.error('Database deletion updates are unavailable:',error);
+        }
+        await new Promise(resolve=>setTimeout(resolve,3000));
+      }
+    }
+    listenForDatabaseDeletions();
+    return()=>{active=false;controller.abort()};
+  },[user?.id]);
   const routes=[
     ['/', 'dashboard.read', <Dashboard/>],['/pos','pos.use',<POS/>],['/inventory','inventory.read',<Inventory/>],
     ['/transfers','transfers.read',<Transfers/>],['/orders','orders.read',<Orders/>],['/customers','customers.read',<Customers/>],

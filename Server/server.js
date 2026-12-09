@@ -16,7 +16,7 @@ import { findDuplicateCustomer } from './customer-identity.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const legacyUploadDir = path.resolve(__dirname, '..', 'uploads');
 const distDir = path.resolve(__dirname, '..', 'dist');
-const { Pool } = pg;
+const { Pool, Client } = pg;
 if (!process.env.DATABASE_URL) {
   throw new Error('DATABASE_URL is required. Business records and uploaded documents are stored in PostgreSQL.');
 }
@@ -69,15 +69,18 @@ await database.query(`CREATE TABLE IF NOT EXISTS dreams_runtime_files (
   original_name TEXT NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`);
-let stored = await database.query('SELECT state FROM dreams_runtime_state WHERE id = 1');
+let stored = await database.query('SELECT state, updated_at::text AS updated_at FROM dreams_runtime_state WHERE id = 1');
 if (!stored.rowCount) {
   await database.query(
     'INSERT INTO dreams_runtime_state (id, state) VALUES (1, $1::jsonb) ON CONFLICT (id) DO NOTHING',
     [JSON.stringify(db)]
   );
-  stored = await database.query('SELECT state FROM dreams_runtime_state WHERE id = 1');
+  stored = await database.query('SELECT state, updated_at::text AS updated_at FROM dreams_runtime_state WHERE id = 1');
 }
 db = stored.rows[0].state;
+let dbUpdatedAt = stored.rows[0].updated_at;
+let stateRevision = 0;
+let persistenceBlocked = false;
 if (!Array.isArray(db.paymentMethods)) db.paymentMethods = [];
 for (const key of ['rolePermissions', 'events', 'announcements', 'tasks', 'locations', 'products', 'cartons', 'users', 'documents']) {
   if (!Array.isArray(db[key])) db[key] = [];
@@ -90,13 +93,40 @@ if (db.reservationExpiryHours === undefined) db.reservationExpiryHours = 24;
 if (!db.paymentMethods.length) db.paymentMethods.push(...defaultPaymentMethods());
 let saveQueue = Promise.resolve();
 let latestSave = saveQueue;
+async function reloadRuntimeState() {
+  const current = await database.query('SELECT state, updated_at::text AS updated_at FROM dreams_runtime_state WHERE id = 1');
+  if (!current.rowCount) throw new Error('The PostgreSQL runtime-state row is missing.');
+  db = current.rows[0].state;
+  dbUpdatedAt = current.rows[0].updated_at;
+  stateRevision += 1;
+}
 function save() {
   const snapshot = JSON.stringify(db);
-  const write = saveQueue.catch(() => {}).then(() => database.query(
-    `INSERT INTO dreams_runtime_state (id, state, updated_at) VALUES (1, $1::jsonb, NOW())
-     ON CONFLICT (id) DO UPDATE SET state = EXCLUDED.state, updated_at = EXCLUDED.updated_at`,
-    [snapshot]
-  ));
+  const revision = stateRevision;
+  const write = saveQueue.catch(() => {}).then(async () => {
+    if (persistenceBlocked || revision !== stateRevision) {
+      throw new Error('Database state changed while this save was queued; retry the operation.');
+    }
+    const result = await database.query(
+      `UPDATE dreams_runtime_state
+       SET state = $1::jsonb, updated_at = NOW()
+       WHERE id = 1 AND updated_at = $2::timestamptz
+       RETURNING updated_at::text AS updated_at`,
+      [snapshot, dbUpdatedAt]
+    );
+    if (!result.rowCount) {
+      persistenceBlocked = true;
+      try {
+        await reloadRuntimeState();
+        persistenceBlocked = false;
+      } catch (error) {
+        persistenceBlocked = true;
+        throw error;
+      }
+      throw new Error('Database state changed outside this server; local state was refreshed. Retry the operation.');
+    }
+    dbUpdatedAt = result.rows[0].updated_at;
+  });
   saveQueue = write;
   latestSave = write;
   latestSave.catch(error => console.error('Failed to persist business data:', error));
@@ -419,6 +449,110 @@ function releaseExpiredReservations() {
 }
 
 const app = express();
+const deletionSubscribers = new Set();
+let deletionListener;
+let deletionReconnectTimer;
+let deletionListenerConnecting = false;
+let deletionSyncQueue = Promise.resolve();
+
+function broadcastDeletion(payload) {
+  const message = `event: deletion\ndata: ${JSON.stringify(payload)}\n\n`;
+  for (const response of deletionSubscribers) {
+    try {
+      response.write(message);
+    } catch (error) {
+      console.error('Could not notify an app session about a database deletion:', error);
+      deletionSubscribers.delete(response);
+    }
+  }
+}
+
+function syncAfterDatabaseDeletion(payload, broadcast = true, onlyIfUpdated = false) {
+  deletionSyncQueue = deletionSyncQueue.catch(() => {}).then(async () => {
+    persistenceBlocked = true;
+    try {
+      await saveQueue.catch(() => {});
+      const previousUpdatedAt = dbUpdatedAt;
+      if (onlyIfUpdated) {
+        const current = await database.query('SELECT updated_at::text AS updated_at FROM dreams_runtime_state WHERE id = 1');
+        if (!current.rowCount) throw new Error('The PostgreSQL runtime-state row is missing.');
+        if (current.rows[0].updated_at === previousUpdatedAt) {
+          persistenceBlocked = false;
+          return;
+        }
+      }
+      await reloadRuntimeState();
+      persistenceBlocked = false;
+      if (broadcast && (!onlyIfUpdated || previousUpdatedAt !== dbUpdatedAt)) broadcastDeletion(payload);
+    } catch (error) {
+      persistenceBlocked = true;
+      throw error;
+    }
+  });
+  return deletionSyncQueue;
+}
+
+function scheduleDeletionListenerReconnect() {
+  if (deletionReconnectTimer) return;
+  deletionReconnectTimer = setTimeout(() => {
+    deletionReconnectTimer = undefined;
+    void connectDeletionListener();
+  }, 5000);
+  deletionReconnectTimer.unref?.();
+}
+
+async function connectDeletionListener() {
+  if (deletionListenerConnecting || deletionListener) return;
+  deletionListenerConnecting = true;
+  const listener = new Client({
+    connectionString: process.env.DATABASE_LISTEN_URL || process.env.DATABASE_URL,
+    application_name: 'dreams-bms-delete-listener'
+  });
+  listener.on('notification', notification => {
+    if (notification.channel !== 'dreams_runtime_state_deleted') return;
+    try {
+      const payload = JSON.parse(notification.payload || '{}');
+      void syncAfterDatabaseDeletion({
+        collection: payload.collection,
+        deletedCount: payload.deleted_count
+      }).catch(error => {
+        console.error('Failed to refresh app state after a database deletion:', error);
+        if (deletionListener === listener) deletionListener = undefined;
+        void listener.end().catch(() => {});
+        scheduleDeletionListenerReconnect();
+      });
+    } catch (error) {
+      console.error('Invalid database deletion notification:', error);
+    }
+  });
+  listener.on('error', error => {
+    console.error('Database deletion listener error:', error);
+    if (deletionListener === listener) deletionListener = undefined;
+    void listener.end().catch(() => {});
+    scheduleDeletionListenerReconnect();
+  });
+  listener.on('end', () => {
+    if (deletionListener !== listener) return;
+    deletionListener = undefined;
+    scheduleDeletionListenerReconnect();
+  });
+
+  try {
+    await listener.connect();
+    await listener.query('LISTEN dreams_runtime_state_deleted');
+    deletionListener = listener;
+    console.log('Listening for direct database deletions.');
+    await syncAfterDatabaseDeletion({}, true, true);
+  } catch (error) {
+    console.error('Could not start the database deletion listener:', error);
+    if (deletionListener === listener) deletionListener = undefined;
+    void listener.end().catch(() => {});
+    scheduleDeletionListenerReconnect();
+  } finally {
+    deletionListenerConnecting = false;
+  }
+}
+
 const allowedOrigins = new Set(
   String(process.env.CORS_ORIGINS || 'https://portal.dreamsanitary.com')
     .split(',')
@@ -491,6 +625,24 @@ app.use('/api', (req, res, next) => {
   } catch { return res.status(401).json({ error: 'Session expired' }); }
   releaseExpiredReservations();
   next();
+});
+app.get('/api/database/changes', (req, res) => {
+  res.status(200);
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+  res.write(': connected\n\n');
+  deletionSubscribers.add(res);
+
+  const heartbeat = setInterval(() => {
+    if (!res.writableEnded) res.write(': keep-alive\n\n');
+  }, 25000);
+
+  res.on('close', () => {
+    clearInterval(heartbeat);
+    deletionSubscribers.delete(res);
+  });
 });
 app.get('/api/me', (req, res) => {
   const user = db.users.find(entry => entry.id === req.user.id);
@@ -2149,6 +2301,7 @@ if (fs.existsSync(distDir)) {
 
 const port = process.env.PORT || 3001;
 const server = app.listen(port, () => console.log(`Dreams BMS API running on http://127.0.0.1:${port}`));
+void connectDeletionListener();
 server.on('error', error => {
   if (error.code === 'EADDRINUSE') {
     console.error(`Port ${port} is already in use. Stop the existing server before starting another instance.`);
@@ -2169,6 +2322,17 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
       } catch (saveError) {
         console.error('Failed to flush business data during shutdown:', saveError);
         process.exitCode = 1;
+      }
+      if (deletionReconnectTimer) clearTimeout(deletionReconnectTimer);
+      if (deletionListener) {
+        const listener = deletionListener;
+        deletionListener = undefined;
+        try {
+          await listener.end();
+        } catch (listenerError) {
+          console.error('Failed to close the database deletion listener cleanly:', listenerError);
+          process.exitCode = 1;
+        }
       }
       try {
         await database.end();

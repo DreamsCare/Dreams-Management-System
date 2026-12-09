@@ -12,11 +12,14 @@ if (!process.env.DATABASE_URL) {
 }
 
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
-const sql = fs.readFileSync(path.join(__dirname, '001_initial_schema.sql'), 'utf8');
+const migrations = ['001_initial_schema.sql', '002_runtime_delete.sql'];
 
 try {
-  await pool.query(sql);
-  console.log('PostgreSQL schema migration completed.');
+  for (const migration of migrations) {
+    const sql = fs.readFileSync(path.join(__dirname, migration), 'utf8');
+    await pool.query(sql);
+    console.log(`PostgreSQL migration completed: ${migration}`);
+  }
 } finally {
   await pool.end();
 }
