@@ -1158,8 +1158,8 @@ app.post('/api/inventory/stock-in', (req, res) => {
       const quantity = Number(item.quantity);
       const unit = String(item.unit || 'Pack').toLowerCase();
       if (!Number.isInteger(quantity) || quantity <= 0 || !['pack', 'carton'].includes(unit)) return res.status(400).json({ error: 'Invalid stock-in item' });
-      cartons = unit === 'carton' ? quantity : 0;
-      packs = unit === 'pack' ? quantity : 0;
+      cartons = unit === 'carton' ? quantity : Math.floor(quantity / PACKS_PER_CARTON);
+      packs = unit === 'pack' ? quantity % PACKS_PER_CARTON : 0;
     }
     if (!db.products.find(p => p.id === item.productId) || !Number.isInteger(cartons) || cartons < 0 || !Number.isInteger(packs) || packs < 0 || cartons + packs === 0) {
       return res.status(400).json({ error: 'Invalid stock-in item' });
