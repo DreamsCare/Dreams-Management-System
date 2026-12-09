@@ -131,7 +131,7 @@ function Shell({user,setUser,permissions,children}) {
   </div>;
 }
 
-function PageHeader({title,subtitle,action}){return <div className="page-header"><div><h1>{title}</h1>{subtitle&&<p>{subtitle}</p>}</div>{action}</div>}
+function PageHeader({title,subtitle,action}){return <div className={action?'page-header has-action':'page-header'}><div><h1>{title}</h1>{subtitle&&<p>{subtitle}</p>}</div>{action}</div>}
 function EmptyTable({title='No records found'}){return <div className="empty"><Package/><h3>{title}</h3></div>}
 function Modal({title,onClose,children,className=''}){return <div className={`modal-backdrop${className?` ${className}-backdrop`:''}`}><section className={`modal ${className}`}><header><h2>{title}</h2><button onClick={onClose}>×</button></header><div>{children}</div></section></div>}
 async function setArchived(type,id,archived){return api(`/records/${type}/${encodeURIComponent(id)}/archive`,{method:'PATCH',body:JSON.stringify({archived})})}
