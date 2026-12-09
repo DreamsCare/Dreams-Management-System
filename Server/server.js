@@ -1995,12 +1995,23 @@ app.post('/api/stock-adjustments', (req, res) => {
   if (!db.locations.some(location => location.id === req.body.locationId)) return res.status(400).json({ error: 'Select a valid location' });
   const reason = String(req.body.reason || '').trim();
   const items = Array.isArray(req.body.items) ? req.body.items.map(item => ({
-    productId: String(item.productId || '').trim(), newQuantity: Number(item.newQuantity), notes: String(item.notes || '').trim()
+    productId: String(item.productId || '').trim(),
+    newCartons: item.newCartons === undefined ? undefined : Number(item.newCartons),
+    newPacks: item.newPacks === undefined ? undefined : Number(item.newPacks),
+    newQuantity: Number(item.newQuantity),
+    notes: String(item.notes || '').trim()
   })) : [];
   if (!reason || !items.length) return res.status(400).json({ error: 'Enter an adjustment reason and add at least one product' });
-  if (items.some(item => !item.productId || !Number.isInteger(item.newQuantity) || item.newQuantity < 0
-    || !db.products.some(product => product.id === item.productId))) {
-    return res.status(400).json({ error: 'Each item must use a valid product and a non-negative whole-pack quantity' });
+  if (items.some(item => !item.productId || !db.products.some(product => product.id === item.productId)
+    || ((item.newCartons !== undefined || item.newPacks !== undefined)
+      ? item.newCartons === undefined || item.newPacks === undefined
+        || !Number.isInteger(item.newCartons) || item.newCartons < 0
+        || !Number.isInteger(item.newPacks) || item.newPacks < 0
+      : !Number.isInteger(item.newQuantity) || item.newQuantity < 0))) {
+    return res.status(400).json({ error: 'Each item must use a valid product and non-negative whole carton and pack quantities, or a non-negative whole pack total' });
+  }
+  for (const item of items) {
+    if (item.newCartons !== undefined) item.newQuantity = item.newCartons * PACKS_PER_CARTON + item.newPacks;
   }
   if (new Set(items.map(item => item.productId)).size !== items.length) {
     return res.status(409).json({ error: 'A product can only appear once in a stock adjustment. Update its existing row instead.' });
@@ -2015,14 +2026,23 @@ app.patch('/api/stock-adjustments/:id/approve', (req, res) => {
   if (!canAccessLocation(req.user, adjustment.locationId)) return res.status(403).json({ error: 'You do not have access to this business location' });
   if (adjustment.status === 'Approved') return res.status(409).json({ error: 'Adjustment already approved' });
   for (const item of adjustment.items || []) {
-    const total = Number(item.newQuantity);
+    const hasUnitCounts = item.newCartons !== undefined && item.newPacks !== undefined;
+    const total = hasUnitCounts
+      ? Number(item.newCartons) * PACKS_PER_CARTON + Number(item.newPacks)
+      : Number(item.newQuantity);
     if (!db.products.some(product => product.id === item.productId) || !Number.isInteger(total) || total < 0) return res.status(400).json({ error: 'Adjustment quantities must be valid non-negative whole numbers' });
     const row = inventoryRow(adjustment.locationId, item.productId);
     if (row && total < row.reserved_quantity) return res.status(409).json({ error: 'Adjusted stock cannot be lower than reserved stock' });
+    if (row && hasUnitCounts && item.newCartons < row.reserved_cartons) return res.status(409).json({ error: 'Adjusted cartons cannot be lower than reserved cartons' });
+    if (row && hasUnitCounts && item.newPacks < row.reserved_packs) return res.status(409).json({ error: 'Adjusted loose packs cannot be lower than reserved loose packs' });
   }
   for (const item of adjustment.items) {
     const row = inventoryRow(adjustment.locationId, item.productId) || newInventoryRow(adjustment.locationId, item.productId);
-    setStockTotal(row, Number(item.newQuantity));
+    if (item.newCartons !== undefined && item.newPacks !== undefined) {
+      row.carton_quantity = Number(item.newCartons);
+      row.loose_pack_quantity = Number(item.newPacks);
+      syncInventory(row);
+    } else setStockTotal(row, Number(item.newQuantity));
   }
   adjustment.status = 'Approved'; save(); audit(req, 'STOCK_ADJUSTMENT_APPROVED', adjustment.reference);
   res.json(adjustment);
