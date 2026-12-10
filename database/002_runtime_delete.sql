@@ -40,6 +40,7 @@ BEGIN
   END IF;
 
   WITH current_state AS (
+  
     SELECT state
     FROM public.dreams_runtime_state
     WHERE id = 1
