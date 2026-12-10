@@ -12,6 +12,7 @@ import { fileURLToPath } from 'url';
 import pg from 'pg';
 import { parseLegacyCustomerSalesCsv } from './legacy-customer-import.js';
 import { findDuplicateCustomer } from './customer-identity.js';
+import { orderCreditValidationError, outstandingCustomerCredit } from './order-credit.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const legacyUploadDir = path.resolve(__dirname, '..', 'uploads');
@@ -245,7 +246,7 @@ function audit(req, type, reference, details = {}) {
   });
   save();
 }
-const supervisorRoles = ['System Administrator', 'Managing Director', 'Operations Manager', 'Finance Officer'];
+const supervisorRoles = ['System Administrator', 'Managing Director', 'Shareholder-Director', 'Operations Manager', 'Finance Officer'];
 const permissionCatalog = [
   'dashboard.read', 'pos.use', 'inventory.read', 'stock-adjustments.read', 'stocktaking.read',
   'transfers.read', 'orders.read', 'customers.read', 'finance.read', 'employees.read',
@@ -256,6 +257,7 @@ const permissionCatalog = [
 const defaultRolePermissions = {
   'System Administrator': permissionCatalog,
   'Managing Director': permissionCatalog,
+  'Shareholder-Director': permissionCatalog,
   'Operations Manager': permissionCatalog,
   'Finance Officer': ['dashboard.read', 'pos.use', 'orders.read', 'customers.read', 'finance.read', 'calendar.read', 'tasks.read', 'announcements.read', 'reports.read', 'receipts.read', 'pricing.read', 'settings.manage', 'sales.credit'],
   'Warehouse Manager': ['dashboard.read', 'inventory.read', 'stock-adjustments.read', 'stocktaking.read', 'transfers.read', 'orders.read', 'calendar.read', 'tasks.read', 'announcements.read', 'documents.read'],
@@ -299,7 +301,7 @@ async function sendTaskEmail(task) {
 const orderStatuses = ['New', 'Pending confirmation', 'Confirmed', 'Awaiting payment', 'Partially paid', 'Paid', 'Processing', 'Ready for collection', 'Ready for dispatch', 'Dispatched', 'Delivered', 'Completed', 'Cancelled'];
 const canAuthorizeCredit = user => hasPermission(user, 'sales.credit');
 const canManageSettings = user => hasPermission(user, 'settings.manage');
-const canManageAccounts = user => ['System Administrator', 'Managing Director'].includes(user.role);
+const canManageAccounts = user => ['System Administrator', 'Managing Director', 'Shareholder-Director'].includes(user.role);
 const isSystemAdministrator = user => user.role === 'System Administrator';
 const canAccessLocation = (user, locationId) => isSystemAdministrator(user) || !user.locationId || user.locationId === locationId;
 const officeLocation = () => db.locations.find(location => String(location.code || '').toUpperCase() === 'OFF')
@@ -446,6 +448,11 @@ function releaseExpiredReservations() {
   }
   if (changed) save();
   return changed;
+}
+function validateOrderCredit(order) {
+  const customer = db.customers.find(entry => entry.id === order.customerId && !entry.archivedAt && entry.active !== false);
+  const existingCredit = customer ? outstandingCustomerCredit(customer.id, db.sales, db.orders, order.id) : 0;
+  return orderCreditValidationError(order, customer, existingCredit);
 }
 
 const app = express();
@@ -773,7 +780,7 @@ app.get('/api/users', (req, res) => {
   res.json(users.map(user => userResponse(user, req.user)));
 });
 app.post('/api/users', (req, res) => {
-  if (!canManageAccounts(req.user)) return res.status(403).json({ error: 'Only a System Administrator or Managing Director may manage user accounts' });
+  if (!canManageAccounts(req.user)) return res.status(403).json({ error: 'Only a System Administrator, Managing Director, or Shareholder-Director may manage user accounts' });
   const name = String(req.body.name || '').trim();
   const email = String(req.body.email || '').trim().toLowerCase();
   const personalEmail = String(req.body.personalEmail || email).trim().toLowerCase();
@@ -792,7 +799,7 @@ app.post('/api/users', (req, res) => {
   res.status(201).json(userResponse(user, req.user));
 });
 app.patch('/api/users/:id', (req, res) => {
-  if (!canManageAccounts(req.user)) return res.status(403).json({ error: 'Only a System Administrator or Managing Director may manage user accounts' });
+  if (!canManageAccounts(req.user)) return res.status(403).json({ error: 'Only a System Administrator, Managing Director, or Shareholder-Director may manage user accounts' });
   const user = db.users.find(entry => entry.id === req.params.id);
   if (!user) return res.status(404).json({ error: 'System user not found' });
   if (!canAccessLocation(req.user, user.locationId)) return res.status(403).json({ error: 'You do not have access to this user account' });
@@ -839,7 +846,7 @@ app.patch('/api/records/:type/:id/archive', (req, res) => {
   const definition = definitions[type];
   if (!definition) return res.status(404).json({ error: 'This record type cannot be archived' });
   if (!hasPermission(req.user, definition.permission)) return res.status(403).json({ error: 'You do not have permission to manage this record' });
-  if (type === 'employee' && !canManageAccounts(req.user)) return res.status(403).json({ error: 'Only a System Administrator or Managing Director can archive employee accounts' });
+  if (type === 'employee' && !canManageAccounts(req.user)) return res.status(403).json({ error: 'Only a System Administrator, Managing Director, or Shareholder-Director can archive employee accounts' });
   const record = definition.rows.find(entry => String(entry[definition.key]) === recordId);
   if (!record) return res.status(404).json({ error: `${type[0].toUpperCase()}${type.slice(1)} not found` });
   if (type === 'order' && !canAccessLocation(req.user, record.locationId)) return res.status(403).json({ error: 'You do not have access to this order' });
@@ -848,7 +855,7 @@ app.patch('/api/records/:type/:id/archive', (req, res) => {
     const ownerId = type === 'task' ? record.created_by
       : type === 'event' ? record.created_by
         : record.published_by;
-    const canManage = type === 'event' ? canManageSettings(req.user) || ['Managing Director', 'Operations Manager'].includes(req.user.role)
+    const canManage = type === 'event' ? canManageSettings(req.user) || ['Managing Director', 'Shareholder-Director', 'Operations Manager'].includes(req.user.role)
       : canManageSettings(req.user);
     if (ownerId !== req.user.id && !canManage) return res.status(403).json({ error: `Only the record creator or a manager may archive this ${type}` });
   }
@@ -1476,11 +1483,7 @@ app.get('/api/orders', (req, res) => {
 });
 app.post('/api/orders', (req, res) => {
   if (!canAccessLocation(req.user, req.body.locationId)) return res.status(403).json({ error: 'You do not have access to this business location' });
-  if (!db.locations.some(l => l.id === req.body.locationId)) return res.status(400).json({ error: 'Fulfilment location not found' });
-  if (!officeLocation()) return res.status(409).json({ error: 'Office location is not configured' });
-  if (!isOfficeEmployee(req.user) || !isOfficeLocation(req.body.locationId)) {
-    return res.status(403).json({ error: 'Only employees assigned to the Office can create sales orders, and fulfilment must use Office stock' });
-  }
+  if (!db.locations.some(l => l.id === req.body.locationId && l.active !== false)) return res.status(400).json({ error: 'Active fulfilment location not found' });
   if (!(req.body.items || []).length) return res.status(400).json({ error: 'At least one order item is required' });
   const source = String(req.body.source || '').trim();
   if (!source) return res.status(400).json({ error: 'Order source is required' });
@@ -1533,7 +1536,7 @@ app.patch('/api/orders/:id', (req, res) => {
   const customerId = String(req.body.customerId ?? order.customerId ?? '');
   if (customerId && !db.customers.some(customer => customer.id === customerId && !customer.archivedAt)) return res.status(400).json({ error: 'Customer not found or is archived' });
   const locationId = String(req.body.locationId ?? order.locationId);
-  if (!canAccessLocation(req.user, locationId) || !isOfficeLocation(locationId)) return res.status(403).json({ error: 'Orders must use an accessible Office fulfilment location' });
+  if (!canAccessLocation(req.user, locationId) || !db.locations.some(location => location.id === locationId && location.active !== false)) return res.status(403).json({ error: 'Orders must use an accessible active fulfilment location' });
   const source = String(req.body.source ?? order.source).trim();
   const assignedEmployeeId = String(req.body.assignedEmployeeId ?? order.assignedEmployeeId);
   if (!source) return res.status(400).json({ error: 'Order source is required' });
@@ -1579,7 +1582,6 @@ app.patch('/api/orders/:id/status', (req, res) => {
   const status = String(req.body.status || '');
   if (!orderStatuses.includes(status)) return res.status(400).json({ error: 'Invalid order status' });
   if (order.status === 'Cancelled' || order.status === 'Completed') return res.status(409).json({ error: 'This order is already closed' });
-  if (status === 'Dispatched' && !isOfficeLocation(order.locationId)) return res.status(403).json({ error: 'Customer orders must be dispatched from Office stock' });
   if (status === 'Paid' && order.payment_status !== 'Paid') return res.status(409).json({ error: 'Record full payment before marking this order paid' });
   if (status === 'Partially paid' && order.payment_status !== 'Partially paid') return res.status(409).json({ error: 'Record a partial payment before applying this status' });
   if (status === 'Confirmed' && order.reserveStock && order.reservationStatus !== 'Reserved') {
@@ -1589,15 +1591,16 @@ app.patch('/api/orders/:id/status', (req, res) => {
   }
   if (status === 'Dispatched') {
     if (order.status !== 'Ready for dispatch') return res.status(409).json({ error: 'Order must be ready for dispatch first' });
-    if (order.payment_status !== 'Paid') return res.status(409).json({ error: 'Order must be fully paid before dispatch' });
-    if (!isOfficeEmployee(req.user) || !isOfficeLocation(order.locationId)) return res.status(403).json({ error: 'Only Office employees can dispatch orders from Office stock' });
+    const creditError = validateOrderCredit(order);
+    if (creditError) return res.status(400).json({ error: creditError });
     try { fulfillOrderStock(order); }
     catch (e) { return res.status(order.reservationStatus === 'Reserved' ? 409 : 400).json({ error: e.message }); }
     order.reservationStatus = 'Fulfilled';
   }
   if (status === 'Delivered' && order.status !== 'Dispatched') return res.status(409).json({ error: 'Only dispatched orders can be marked delivered' });
   if (status === 'Completed' && order.status === 'Ready for collection') {
-    if (order.payment_status !== 'Paid') return res.status(409).json({ error: 'Order must be fully paid before collection' });
+    const creditError = validateOrderCredit(order);
+    if (creditError) return res.status(400).json({ error: creditError });
     try { fulfillOrderStock(order); }
     catch (e) { return res.status(order.reservationStatus === 'Reserved' ? 409 : 400).json({ error: e.message }); }
     order.reservationStatus = 'Fulfilled';
@@ -2281,7 +2284,7 @@ app.get('/api/role-permissions', (req, res) => {
   })));
 });
 app.post('/api/role-permissions', (req, res) => {
-  if (!canManageAccounts(req.user)) return res.status(403).json({ error: 'Only a System Administrator or Managing Director may change role access' });
+  if (!canManageAccounts(req.user)) return res.status(403).json({ error: 'Only a System Administrator, Managing Director, or Shareholder-Director may change role access' });
   const role = String(req.body.role || '').trim();
   const permission = String(req.body.permission || '').trim();
   if (!role || !permissionCatalog.includes(permission) || typeof req.body.enabled !== 'boolean') return res.status(400).json({ error: 'Role, valid permission and enabled state are required' });
