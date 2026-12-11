@@ -87,6 +87,7 @@ const nav=[
 function Shell({user,setUser,permissions,children}) {
   const [open,setOpen]=useState(false);const navigate=useNavigate();
   const [searchTerm,setSearchTerm]=useState('');const [searchMatches,setSearchMatches]=useState([]);const [searchOpen,setSearchOpen]=useState(false);const [searchBusy,setSearchBusy]=useState(false);const [searchError,setSearchError]=useState('');
+  const [notifications,setNotifications]=useState([]);const [notificationsOpen,setNotificationsOpen]=useState(false);const [notificationError,setNotificationError]=useState('');
   const searchRoot=useRef(null);
   useEffect(()=>{
     let active=true;
@@ -103,7 +104,70 @@ function Shell({user,setUser,permissions,children}) {
     document.addEventListener('pointerdown',closeSearch);
     return()=>document.removeEventListener('pointerdown',closeSearch);
   },[]);
+  useEffect(()=>{
+    let active=true;
+    const controller=new AbortController();
+    const loadNotifications=()=>api('/notifications').then(value=>{if(active){setNotifications(value);setNotificationError('')}}).catch(error=>{if(active)setNotificationError(error.message)});
+    async function listenForNotifications(){
+      while(active){
+        try{
+          await loadNotifications();
+          const response=await fetch(`${API}/database/changes`,{headers:{Authorization:`Bearer ${getToken()}`},signal:controller.signal});
+          if(!response.ok)throw new Error(`Notification stream failed (${response.status})`);
+          if(!response.body)throw new Error('Live notifications are not supported by this browser');
+          const reader=response.body.getReader();
+          const decoder=new TextDecoder();
+          let buffer='';
+          while(active){
+            const {value,done}=await reader.read();
+            if(done)break;
+            buffer+=decoder.decode(value,{stream:true});
+            const events=buffer.split(/\r?\n\r?\n/);
+            buffer=events.pop()||'';
+            for(const event of events){
+              if(!event.split(/\r?\n/).some(line=>line.trim()==='event: notification'))continue;
+              const data=event.split(/\r?\n/).find(line=>line.startsWith('data: '));
+              if(!data)continue;
+              const notification=JSON.parse(data.slice(6));
+              setNotifications(current=>[notification,...current.filter(item=>item.id!==notification.id)].slice(0,100));
+              window.dispatchEvent(new CustomEvent('dreams-notification',{detail:notification}));
+              if(document.hidden&&'Notification' in window&&Notification.permission==='granted'){
+                const alert=new Notification(notification.title,{body:notification.body||'',tag:notification.id});
+                alert.onclick=()=>{window.focus();navigate(notification.href||'/announcements');alert.close()};
+              }
+            }
+          }
+        }catch(error){
+          if(!active||error.name==='AbortError')return;
+          console.error('Live notifications are unavailable:',error);
+          if(active)setNotificationError('Live updates are reconnecting.');
+        }
+        if(active)await new Promise(resolve=>setTimeout(resolve,3000));
+      }
+    }
+    listenForNotifications();
+    return()=>{active=false;controller.abort()};
+  },[user?.id]);
   function logout(){localStorage.clear();setUser(null);navigate('/login');}
+  async function openNotifications(){
+    setNotificationsOpen(value=>!value);
+    if('Notification' in window&&Notification.permission==='default')await Notification.requestPermission();
+    api('/notifications').then(setNotifications).catch(error=>setNotificationError(error.message));
+  }
+  async function openNotification(notification){
+    try{
+      await api(`/notifications/${encodeURIComponent(notification.id)}`,{method:'PATCH'});
+      setNotifications(current=>current.map(item=>item.id===notification.id?{...item,read:true}:item));
+      setNotificationsOpen(false);
+      navigate(notification.href||'/announcements');
+    }catch(error){setNotificationError(error.message)}
+  }
+  async function markAllNotificationsRead(){
+    try{
+      await api('/notifications/read-all',{method:'POST'});
+      setNotifications(current=>current.map(item=>({...item,read:true})));
+    }catch(error){setNotificationError(error.message)}
+  }
   const mobileNav=nav.filter(item=>['/','/pos','/orders','/inventory'].includes(item.to)&&permissions.includes(item.permission));
   return <div className="shell">
     {open&&<button className="sidebar-backdrop" aria-label="Close navigation" onClick={()=>setOpen(false)}/>}
@@ -120,7 +184,15 @@ function Shell({user,setUser,permissions,children}) {
             {searchBusy?<p>Searching…</p>:searchError?<p role="alert">{searchError}</p>:searchMatches.length?searchMatches.map((match,index)=><button type="button" role="option" aria-selected="false" key={`${match.type}-${match.title}-${index}`} onClick={()=>{navigate(match.href);setSearchTerm('');setSearchOpen(false)}}><strong>{match.type}</strong><span>{match.title}</span>{match.detail&&<small>{match.detail}</small>}</button>):<p>No matching records found.</p>}
           </div>}
         </div>
-        <button className="icon-btn"><Bell size={19}/><i/></button>
+        <div className="notification-menu">
+          <button type="button" className="icon-btn notification-trigger" aria-label={`Notifications${notifications.some(item=>!item.read)?`, ${notifications.filter(item=>!item.read).length} unread`:''}`} aria-expanded={notificationsOpen} onClick={openNotifications}><Bell size={19}/>{notifications.some(item=>!item.read)&&<i/>}</button>
+          {notificationsOpen&&<section className="notification-popover" aria-label="Notifications">
+            <header><strong>Notifications</strong><button type="button" className="text-button" onClick={markAllNotificationsRead}>Mark all read</button></header>
+            {notificationError&&<p className="notification-error" role="alert">{notificationError}</p>}
+            {'Notification' in window&&<small className="notification-permission">{Notification.permission==='granted'?'Desktop alerts enabled':Notification.permission==='denied'?'Enable alerts in your browser settings':'Allow browser alerts from this device'}</small>}
+            <div className="notification-items">{notifications.length?notifications.map(item=><button type="button" key={item.id} className={`notification-item${item.read?'':' unread'}`} onClick={()=>openNotification(item)}><strong>{item.title}</strong><span>{item.body}</span><small>{new Date(item.createdAt).toLocaleString()}</small></button>):<p className="notification-empty">You’re all caught up.</p>}</div>
+          </section>}
+        </div>
         <div className="profile"><div className="avatar">{user.name?.[0]}</div><div><strong>{user.name}</strong><span>{user.role}</span></div><ChevronDown size={15}/></div>
       </header>
       <main className="content">{children}</main>
@@ -283,7 +355,7 @@ function Dashboard(){
 
 function Inventory(){
   const [rows,setRows]=useState([]);const [locations,setLocations]=useState([]);const [location,setLocation]=useState('');const [stockInLocation,setStockInLocation]=useState('');const [show,setShow]=useState(false);
-  const [products,setProducts]=useState([]);const [form,setForm]=useState({items:[{productId:'',quantity:''}],reference:'',notes:''});const [error,setError]=useState('');
+  const [products,setProducts]=useState([]);const [form,setForm]=useState({items:[{productId:'',quantity:'',unit:'Pack'}],reference:'',notes:''});const [error,setError]=useState('');
   const [searchParams,setSearchParams]=useSearchParams();const search=searchParams.get('search')||'';
   const user=JSON.parse(localStorage.getItem('dreams_user')||'{}');
   const canStockIn=locations.length>0;
@@ -292,16 +364,16 @@ function Inventory(){
   async function load(){const [i,l,p]=await Promise.all([api(location?'/inventory?locationId='+location:'/inventory'),api('/locations'),api('/products')]);setRows(i);setLocations(l);setProducts(p);}
   useEffect(()=>{load()},[location]);
   function openStockIn(){setStockInLocation(location||user.locationId||locations[0]?.id||'');setError('');setShow(true);}
-  async function stockIn(e){e.preventDefault();setError('');try{await api('/inventory/stock-in',{method:'POST',body:JSON.stringify({locationId:stockInLocation,reference:form.reference,notes:form.notes,items:form.items.map(item=>({productId:item.productId,quantity:Number(item.quantity),unit:'Pack'}))})});setShow(false);setForm({items:[{productId:'',quantity:''}],reference:'',notes:''});await load();}catch(e){setError(e.message)}}
+  async function stockIn(e){e.preventDefault();setError('');try{await api('/inventory/stock-in',{method:'POST',body:JSON.stringify({locationId:stockInLocation,reference:form.reference,notes:form.notes,items:form.items.map(item=>({productId:item.productId,cartons:item.unit==='Carton'?Number(item.quantity):0,packs:item.unit==='Pack'?Number(item.quantity):0}))})});setShow(false);setForm({items:[{productId:'',quantity:'',unit:'Pack'}],reference:'',notes:''});await load();}catch(e){setError(e.message)}}
   return <>
-    <PageHeader title="Inventory" subtitle="Enter stock in packs. Cartons and remaining loose packs are calculated automatically (24 packs per carton)." action={<button className="primary" disabled={!canStockIn} onClick={openStockIn}><Plus size={17}/>Stock in</button>}/>
+    <PageHeader title="Inventory" subtitle="Receive stock as sealed cartons or loose packs. Each carton contains 24 packs." action={<button className="primary" disabled={!canStockIn} onClick={openStockIn}><Plus size={17}/>Stock in</button>}/>
     <div className="toolbar"><InlineSearch value={search} onChange={updateSearch} placeholder="Search products or locations…"/><CustomSelect aria-label="Filter inventory by location" value={location} onChange={e=>setLocation(e.target.value)}><option value="">All locations</option>{locations.map(l=><option key={l.id} value={l.id}>{l.name}</option>)}</CustomSelect><button className="secondary">Export</button></div>
-    <section className="table-card"><table><thead><tr><th>Product</th><th>Location</th><th>Cartons (24 packs)</th><th>Loose packs</th><th>Total packs</th><th>Reserved packs</th><th>Reorder level</th><th>Status</th></tr></thead><tbody>{visibleRows.map(r=>{const quantity=Number(r.quantity||0);const available=quantity-Number(r.reserved_quantity||0);const cartons=Math.floor(quantity/24);const packs=quantity%24;return <tr key={r.location_id+r.product_id}><td><strong>{r.name}</strong><small>{r.code}</small></td><td>{r.location_name}</td><td>{cartons}<small>{cartons*24} packs</small></td><td>{packs}</td><td><strong>{quantity}</strong></td><td>{r.reserved_quantity}</td><td>{r.reorder_level}</td><td><span className={'badge '+(available<=r.reorder_level?'danger':'success')}>{available<=r.reorder_level?'Low':'Healthy'}</span></td></tr>})}</tbody></table>{!visibleRows.length&&<EmptyTable title={search?'No inventory matches this search':'No inventory records'}/>}</section>
+    <section className="table-card"><table><thead><tr><th>Product</th><th>Location</th><th>Cartons (24 packs)</th><th>Loose packs</th><th>Total packs</th><th>Reserved packs</th><th>Reorder level</th><th>Status</th></tr></thead><tbody>{visibleRows.map(r=>{const quantity=Number(r.quantity||0);const available=quantity-Number(r.reserved_quantity||0);const cartons=Number(r.carton_quantity??Math.floor(quantity/24));const packs=Number(r.loose_pack_quantity??(quantity%24));return <tr key={r.location_id+r.product_id}><td><strong>{r.name}</strong><small>{r.code}</small></td><td>{r.location_name}</td><td>{cartons}<small>{cartons*24} packs</small></td><td>{packs}</td><td><strong>{quantity}</strong></td><td>{r.reserved_quantity}</td><td>{r.reorder_level}</td><td><span className={'badge '+(available<=r.reorder_level?'danger':'success')}>{available<=r.reorder_level?'Low':'Healthy'}</span></td></tr>})}</tbody></table>{!visibleRows.length&&<EmptyTable title={search?'No inventory matches this search':'No inventory records'}/>}</section>
     {show&&<Modal title="Record stock in" onClose={()=>setShow(false)}><form className="form-grid" onSubmit={stockIn}>
       {error&&<div className="alert span">{error}</div>}
       <label>Receiving location<CustomSelect required value={stockInLocation} onChange={e=>setStockInLocation(e.target.value)}><option value="">Select location</option>{locations.map(l=><option key={l.id} value={l.id}>{l.name}</option>)}</CustomSelect></label>
-      <div className="span"><strong>Products received</strong>{form.items.map((item,index)=>{const quantity=Number(item.quantity||0);return <div className="order-item-row" key={index}><CustomSelect aria-label="Stock-in product" value={item.productId} onChange={e=>setForm(current=>({...current,items:current.items.map((part,i)=>i===index?{...part,productId:e.target.value}:part)}))} required><option value="">Select product / size</option>{products.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</CustomSelect><input aria-label="Total packs received" placeholder="Total packs" type="number" min="1" step="1" value={item.quantity} onChange={e=>setForm(current=>({...current,items:current.items.map((part,i)=>i===index?{...part,quantity:e.target.value}:part)}))} required/><span aria-live="polite">{Math.floor(quantity/24)} cartons · {quantity%24} loose packs</span>{form.items.length>1&&<button type="button" className="secondary" onClick={()=>setForm(current=>({...current,items:current.items.filter((_,i)=>i!==index)}))}>Remove</button>}</div>})}<button type="button" className="secondary" onClick={()=>setForm(current=>({...current,items:[...current.items,{productId:'',quantity:''}]}))}><Plus size={15}/>Add another product / size</button></div>
-      <p className="span">Enter the total number of packs for each size. The system converts every 24 packs into one carton and keeps the remainder as loose packs.</p>
+      <div className="span"><strong>Products received</strong>{form.items.map((item,index)=>{const quantity=Number(item.quantity||0);return <div className="order-item-row" key={index}><CustomSelect aria-label="Stock-in product" value={item.productId} onChange={e=>setForm(current=>({...current,items:current.items.map((part,i)=>i===index?{...part,productId:e.target.value}:part)}))} required><option value="">Select product / size</option>{products.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</CustomSelect><CustomSelect aria-label="Stock unit" value={item.unit} onChange={e=>setForm(current=>({...current,items:current.items.map((part,i)=>i===index?{...part,unit:e.target.value,quantity:''}:part)}))}><option value="Carton">Cartons</option><option value="Pack">Packs</option></CustomSelect><input aria-label={`Quantity in ${item.unit.toLowerCase()}s received`} placeholder={item.unit==='Carton'?'Number of cartons':'Number of packs'} type="number" min="1" step="1" value={item.quantity} onChange={e=>setForm(current=>({...current,items:current.items.map((part,i)=>i===index?{...part,quantity:e.target.value}:part)}))} required/><span aria-live="polite">{item.unit==='Carton'?`${quantity} cartons · ${quantity*24} packs`:`${quantity} loose packs`}</span>{form.items.length>1&&<button type="button" className="secondary" onClick={()=>setForm(current=>({...current,items:current.items.filter((_,i)=>i!==index)}))}>Remove</button>}</div>})}<button type="button" className="secondary" onClick={()=>setForm(current=>({...current,items:[...current.items,{productId:'',quantity:'',unit:'Pack'}]}))}><Plus size={15}/>Add another product / size</button></div>
+      <p className="span">Choose the unit for each product. Cartons are tracked separately from loose packs and contain 24 packs each.</p>
       <label>Reference<input value={form.reference} onChange={e=>setForm({...form,reference:e.target.value})}/></label>
       <label className="span">Notes<textarea value={form.notes} onChange={e=>setForm({...form,notes:e.target.value})}/></label>
       <div className="form-actions span"><button type="button" className="secondary" onClick={()=>setShow(false)}>Cancel</button><button className="primary">Save stock in</button></div>
@@ -663,7 +735,7 @@ function Announcements(){
   const [replyEditing,setReplyEditing]=useState(null);const [replyText,setReplyText]=useState('');
   const [message,setMessage]=useState('');const [isError,setIsError]=useState(false);
   const user=JSON.parse(localStorage.getItem('dreams_user')||'{}');
-  function load(){api(`/announcements${showArchived?'?includeArchived=true':''}`).then(setRows).catch(e=>{setMessage(e.message);setIsError(true)})}useEffect(()=>{load()},[showArchived]);
+  function load(){api(`/announcements${showArchived?'?includeArchived=true':''}`).then(setRows).catch(e=>{setMessage(e.message);setIsError(true)})}useEffect(()=>{load()},[showArchived]);useEffect(()=>{const refresh=()=>load();window.addEventListener('dreams-notification',refresh);return()=>window.removeEventListener('dreams-notification',refresh)},[showArchived]);
   function mayEdit(authorId){return authorId===user.id||['System Administrator','Managing Director','Shareholder-Director','Operations Manager'].includes(user.role)}
   function mayEditReply(reply){return reply.authorId===user.id}
   function beginEdit(announcement){setEditing(announcement);setForm({title:announcement.title,body:announcement.body});setShow(true)}
@@ -690,7 +762,7 @@ function Announcements(){
       <div className="megaphone"><Megaphone/></div><div className="announcement-content"><div className="announcement-heading"><h3>{announcement.title}</h3>{announcement.archivedAt&&<span className="badge danger">Archived</span>}{mayEdit(announcement.published_by)&&<><button className="secondary" onClick={()=>beginEdit(announcement)}><Edit3 size={15}/>Edit</button><button className="secondary" onClick={()=>toggleArchive(announcement)}>{announcement.archivedAt?'Restore':'Archive'}</button></>}</div>
         <p className="announcement-body">{announcement.body}</p><small>Published by {announcement.published_name||'Management'} · {new Date(announcement.published_at).toLocaleString()}{announcement.edited_at?' · Edited':''}{announcement.sourceTaskId?' · Task update':''}</small>
         <div className="announcement-replies"><h4>Conversation ({(announcement.replies||[]).length})</h4>
-          {(announcement.replies||[]).map(reply=><div key={reply.id} className={`announcement-reply${reply.parentReplyId?' nested':''}`}>
+          {(announcement.replies||[]).map(reply=><div key={reply.id} className={`announcement-reply${reply.parentReplyId?' nested':''}${reply.authorId===user.id?' own':''}`}>
             <div className="reply-meta"><strong>{reply.authorName||'Employee'}</strong><small>{new Date(reply.createdAt).toLocaleString()}{reply.editedAt?' · Edited':''}</small></div>
             {replyEditing?.announcementId===announcement.id&&replyEditing.replyId===reply.id?<div className="reply-edit"><textarea rows="2" value={replyText} onChange={e=>setReplyText(e.target.value)}/><button className="primary" onClick={()=>saveReply(announcement.id,reply.id)}>Save</button><button className="secondary" onClick={()=>setReplyEditing(null)}>Cancel</button></div>:<p>{reply.body}</p>}
             {mayEditReply(reply)&&replyEditing?.replyId!==reply.id&&<button className="text-button" onClick={()=>{setReplyEditing({announcementId:announcement.id,replyId:reply.id});setReplyText(reply.body)}}>Edit</button>}
@@ -1119,7 +1191,7 @@ function SystemSettings(){
     <div className="settings-grid">
       <section className="card"><header><h3>Business profile and location</h3></header>{canManage?<form className="settings-form" onSubmit={saveCompany}><label>Company name<input required value={company.name} onChange={e=>setCompany({...company,name:e.target.value})}/></label><label>Phone<input value={company.phone} onChange={e=>setCompany({...company,phone:e.target.value})}/></label><label>Email<input type="email" value={company.email} onChange={e=>setCompany({...company,email:e.target.value})}/></label><label>Head office address<input value={company.address} onChange={e=>setCompany({...company,address:e.target.value})}/></label><button className="primary">Save business profile</button></form>:<p>{company.name}<br/>{company.phone}<br/>{company.email}<br/>{company.address}</p>}</section>
       <section className="card"><header><h3>Payment methods</h3></header>{methods.map(method=><div className="setting-row" key={method.id}><span className="setting-icon"><CreditCard/></span><div><strong>{method.name}</strong><small>{method.active?'Active':'Inactive'} · manually recorded unless verified by integration</small></div>{canManage&&<button className="secondary" onClick={()=>toggleMethod(method)}>{method.active?'Disable':'Enable'}</button>}</div>)}{canManage&&<form className="settings-form" onSubmit={addMethod}><label>Add configurable method<input required value={newMethod} onChange={e=>setNewMethod(e.target.value)} placeholder="e.g. Cheque"/></label><button className="secondary">Add payment method</button></form>}</section>
-      <section className="card"><header><h3>Task email delivery</h3><span className={`badge ${emailSettings.configured?'success':'warning'}`}>{emailSettings.configured?'Configured':'Needs setup'}</span></header><p>{emailSettings.configured?`SMTP email is enabled${emailSettings.sender?` from ${emailSettings.sender}`:''}.`:'Task emails will not send until SMTP is configured.'}</p><small>Set SMTP_HOST, SMTP_PORT, SMTP_SECURE, SMTP_USER, SMTP_PASS and SMTP_FROM in the server .env file, then restart the backend. See .env.example. Passwords are not stored in business data.</small></section>
+      <section className="card"><header><h3>Announcement and task email delivery</h3><span className={`badge ${emailSettings.configured?'success':'warning'}`}>{emailSettings.configured?'Configured':'Needs setup'}</span></header><p>{emailSettings.configured?`SMTP email is enabled${emailSettings.sender?` from ${emailSettings.sender}`:''}.`:'Off-device announcement and task emails require SMTP configuration. In-app notifications remain available.'}</p><small>Set SMTP_HOST, SMTP_PORT, SMTP_SECURE, SMTP_USER, SMTP_PASS and SMTP_FROM in the server .env file, then restart the backend. See .env.example. Passwords are not stored in business data.</small></section>
       <section className="card"><header><h3>Stock reservation policy</h3></header>{canManage?<form className="settings-form" onSubmit={saveReservationPolicy}><label>Release unpaid reservations after hours<input type="number" min="1" max="720" value={expiryHours} onChange={e=>setExpiryHours(e.target.value)} placeholder="Leave blank to disable expiry"/></label><small>Cancelled reservations release immediately; paid reservations remain reserved until fulfilment.</small><button className="primary">Save reservation policy</button></form>:<p>{expiryHours?`Unpaid reservations expire after ${expiryHours} hours.`:'Unpaid reservations do not expire automatically.'}</p>}</section>
     </div>
     <div className="settings-grid">

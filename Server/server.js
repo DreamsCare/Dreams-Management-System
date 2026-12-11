@@ -14,6 +14,7 @@ import { parseLegacyCustomerSalesCsv } from './legacy-customer-import.js';
 import { findDuplicateCustomer } from './customer-identity.js';
 import { orderCreditValidationError, outstandingCustomerCredit } from './order-credit.js';
 import { allocateReceiptNumber, initializeReceiptNumberStorage } from './receipt-number.js';
+import { allocateOrderNumber, initializeOrderNumberStorage } from './order-number.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const legacyUploadDir = path.resolve(__dirname, '..', 'uploads');
@@ -84,7 +85,7 @@ let dbUpdatedAt = stored.rows[0].updated_at;
 let stateRevision = 0;
 let persistenceBlocked = false;
 if (!Array.isArray(db.paymentMethods)) db.paymentMethods = [];
-for (const key of ['rolePermissions', 'events', 'announcements', 'tasks', 'locations', 'products', 'cartons', 'users', 'documents']) {
+for (const key of ['rolePermissions', 'events', 'announcements', 'tasks', 'locations', 'products', 'cartons', 'users', 'documents', 'notifications']) {
   if (!Array.isArray(db[key])) db[key] = [];
 }
 for (const user of db.users) {
@@ -94,6 +95,7 @@ for (const user of db.users) {
 if (db.reservationExpiryHours === undefined) db.reservationExpiryHours = 24;
 if (!db.paymentMethods.length) db.paymentMethods.push(...defaultPaymentMethods());
 await initializeReceiptNumberStorage(database, db.sales);
+await initializeOrderNumberStorage(database, db.orders);
 let saveQueue = Promise.resolve();
 let latestSave = saveQueue;
 async function reloadRuntimeState() {
@@ -459,6 +461,7 @@ function validateOrderCredit(order) {
 
 const app = express();
 const deletionSubscribers = new Set();
+const notificationSubscribers = new Map();
 let deletionListener;
 let deletionReconnectTimer;
 let deletionListenerConnecting = false;
@@ -473,6 +476,53 @@ function broadcastDeletion(payload) {
       console.error('Could not notify an app session about a database deletion:', error);
       deletionSubscribers.delete(response);
     }
+  }
+}
+
+function broadcastNotification(notification) {
+  const subscribers = notificationSubscribers.get(notification.userId);
+  if (!subscribers) return;
+  const message = `event: notification\ndata: ${JSON.stringify(notification)}\n\n`;
+  for (const response of subscribers) {
+    try {
+      response.write(message);
+    } catch (error) {
+      console.error('Could not deliver a live notification to an app session:', error);
+      subscribers.delete(response);
+    }
+  }
+}
+
+function createNotification(userId, title, body, announcementId) {
+  const notification = {
+    id: id('NOTIF'), userId, title, body, announcementId,
+    href: '/announcements', read: false, createdAt: new Date().toISOString()
+  };
+  db.notifications.push(notification);
+  return notification;
+}
+
+async function sendAnnouncementEmails(notifications) {
+  const host = String(process.env.SMTP_HOST || '').trim();
+  const from = String(process.env.SMTP_FROM || process.env.SMTP_USER || '').trim();
+  const port = Number(process.env.SMTP_PORT || 587);
+  if (!host || !from || !Number.isInteger(port) || port < 1 || port > 65535) return;
+
+  const transporter = nodemailer.createTransport({
+    host, port, secure: String(process.env.SMTP_SECURE || '').toLowerCase() === 'true',
+    ...(process.env.SMTP_USER ? { auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS || '' } } : {})
+  });
+  const deliveries = await Promise.allSettled(notifications.map(notification => {
+    const user = db.users.find(entry => entry.id === notification.userId && entry.active !== false);
+    const recipient = String(user?.personalEmail || user?.email || '').trim();
+    if (!recipient) return Promise.resolve();
+    return transporter.sendMail({
+      from, to: recipient, subject: notification.title,
+      text: `${notification.body}\n\nOpen Dreams BMS and visit Announcements to join the conversation.`
+    });
+  }));
+  for (const delivery of deliveries) {
+    if (delivery.status === 'rejected') console.error('Announcement email notification could not be delivered:', delivery.reason);
   }
 }
 
@@ -643,6 +693,8 @@ app.get('/api/database/changes', (req, res) => {
   res.flushHeaders();
   res.write(': connected\n\n');
   deletionSubscribers.add(res);
+  if (!notificationSubscribers.has(req.user.id)) notificationSubscribers.set(req.user.id, new Set());
+  notificationSubscribers.get(req.user.id).add(res);
 
   const heartbeat = setInterval(() => {
     if (!res.writableEnded) res.write(': keep-alive\n\n');
@@ -651,6 +703,9 @@ app.get('/api/database/changes', (req, res) => {
   res.on('close', () => {
     clearInterval(heartbeat);
     deletionSubscribers.delete(res);
+    const subscribers = notificationSubscribers.get(req.user.id);
+    subscribers?.delete(res);
+    if (!subscribers?.size) notificationSubscribers.delete(req.user.id);
   });
 });
 app.get('/api/me', (req, res) => {
@@ -658,6 +713,23 @@ app.get('/api/me', (req, res) => {
   res.json({ id: req.user.id, name: user?.name || '', role: req.user.role, locationId: req.user.locationId || '' });
 });
 app.get('/api/me/permissions', (req, res) => res.json(permissionCatalog.filter(permission => hasPermission(req.user, permission))));
+app.get('/api/notifications', (req, res) => {
+  res.json(db.notifications.filter(notification => notification.userId === req.user.id).slice().reverse().slice(0, 100));
+});
+app.patch('/api/notifications/:id', (req, res) => {
+  const notification = db.notifications.find(entry => entry.id === req.params.id && entry.userId === req.user.id);
+  if (!notification) return res.status(404).json({ error: 'Notification not found' });
+  notification.read = true;
+  save();
+  res.json(notification);
+});
+app.post('/api/notifications/read-all', (req, res) => {
+  for (const notification of db.notifications) {
+    if (notification.userId === req.user.id) notification.read = true;
+  }
+  save();
+  res.json({ message: 'Notifications marked as read' });
+});
 app.get('/api/search', (req, res) => {
   const query = String(req.query.q || '').trim().toLocaleLowerCase().slice(0, 100);
   if (query.length < 2) return res.json([]);
@@ -1491,7 +1563,7 @@ app.get('/api/orders', (req, res) => {
   assigned_employee_name: db.users.find(u => u.id === o.assignedEmployeeId)?.name || ''
   })));
 });
-app.post('/api/orders', (req, res) => {
+app.post('/api/orders', async (req, res) => {
   if (!canAccessLocation(req.user, req.body.locationId)) return res.status(403).json({ error: 'You do not have access to this business location' });
   if (!db.locations.some(l => l.id === req.body.locationId && l.active !== false)) return res.status(400).json({ error: 'Active fulfilment location not found' });
   if (!(req.body.items || []).length) return res.status(400).json({ error: 'At least one order item is required' });
@@ -1521,8 +1593,15 @@ app.post('/api/orders', (req, res) => {
   if (!Number.isFinite(discount) || discount < 0 || discount > subtotal || !Number.isFinite(deliveryCharge) || deliveryCharge < 0) {
     return res.status(400).json({ error: 'Discount or delivery charge is invalid' });
   }
+  let orderNumber;
+  try {
+    orderNumber = await allocateOrderNumber(database, new Date().getFullYear());
+  } catch (error) {
+    console.error('Unable to allocate a unique order number:', error);
+    return res.status(500).json({ error: 'A unique order number could not be allocated. No order was created; please retry.' });
+  }
   const order = {
-    id: id('ORD'), order_number: `ORD-${String(db.orders.length + 1).padStart(5, '0')}`,
+    id: id('ORD'), order_number: orderNumber,
     customerId: req.body.customerId || null, locationId: req.body.locationId, source, saleType,
     items, subtotal, discount, deliveryCharge, total: subtotal - discount + deliveryCharge,
     payment_status: 'Awaiting payment', amount_paid: 0, payments: [], status: 'New',
@@ -1911,12 +1990,27 @@ app.get('/api/announcements', (req, res) => res.json(db.announcements.filter(ann
   ...announcement,
   replies: Array.isArray(announcement.replies) ? announcement.replies : []
 }))));
+function createAnnouncementNotifications(title, body, announcementId, excludedUserId = null) {
+  return db.users
+    .filter(user => user.active !== false && !user.archivedAt && user.id !== excludedUserId)
+    .map(user => createNotification(user.id, title, body, announcementId));
+}
+function deliverAnnouncementNotifications(notifications) {
+  notifications.forEach(broadcastNotification);
+  void sendAnnouncementEmails(notifications).catch(error => {
+    console.error('Announcement email notifications failed:', error);
+  });
+}
 app.post('/api/announcements', (req, res) => {
   const title = String(req.body.title || '').trim();
   const body = String(req.body.body || '').trim();
   if (!title || !body) return res.status(400).json({ error: 'Announcement title and message are required' });
   const announcement = { id: id('ANN'), title, body, published_name: db.users.find(u => u.id === req.user.id)?.name || 'Management', published_by: req.user.id, published_at: new Date().toISOString(), replies: [] };
+  const notifications = createAnnouncementNotifications(`New announcement: ${title}`, body, announcement.id);
   db.announcements.push(announcement); save(); audit(req, 'ANNOUNCEMENT_PUBLISHED', announcement.id);
+  void latestSave.then(() => deliverAnnouncementNotifications(notifications)).catch(error => {
+    console.error('Announcement notifications were not delivered because the announcement could not be saved:', error);
+  });
   res.status(201).json(announcement);
 });
 app.patch('/api/announcements/:id', (req, res) => {
@@ -1943,7 +2037,12 @@ app.post('/api/announcements/:id/replies', (req, res) => {
     authorName: db.users.find(user => user.id === req.user.id)?.name || 'Employee',
     createdAt: new Date().toISOString()
   };
-  replies.push(reply); save(); audit(req, 'ANNOUNCEMENT_REPLIED', announcement.id, { replyId: reply.id });
+  replies.push(reply);
+  const notifications = createAnnouncementNotifications(`New reply: ${announcement.title}`, `${reply.authorName}: ${body}`, announcement.id, req.user.id);
+  save(); audit(req, 'ANNOUNCEMENT_REPLIED', announcement.id, { replyId: reply.id });
+  void latestSave.then(() => deliverAnnouncementNotifications(notifications)).catch(error => {
+    console.error('Reply notifications were not delivered because the reply could not be saved:', error);
+  });
   res.status(201).json(reply);
 });
 app.patch('/api/announcements/:id/replies/:replyId', (req, res) => {
