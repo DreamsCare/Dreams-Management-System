@@ -5,10 +5,11 @@ import { BrowserRouter, Routes, Route, NavLink, Navigate, useNavigate, useSearch
 import {
   LayoutDashboard, Package, ShoppingCart, ClipboardList, Users, WalletCards,
   CalendarDays, CheckSquare, Megaphone, FileText, BarChart3, Settings,
-  Warehouse, ArrowLeftRight, Bell, LogOut, Menu, Search, Plus, ChevronDown,
+  Warehouse, ArrowLeftRight, Bell, LogOut, Menu, Search, Plus, ChevronDown, MessageCircle,
   RefreshCw, ShieldAlert, CreditCard, Trash2, Edit3, Users as UsersIcon,
   Receipt, ClipboardCheck
 } from 'lucide-react';
+import { Announcements, Messages } from './Community.jsx';
 import './styles.css';
 
 const API = '/api';
@@ -77,6 +78,7 @@ const nav=[
   {label:'Tasks',to:'/tasks',icon:CheckSquare,permission:'tasks.read'},
   {label:'Projects',to:'/projects',icon:Package,permission:'projects.read'},
   {label:'Announcements',to:'/announcements',icon:Megaphone,permission:'announcements.read'},
+  {label:'Messages',to:'/messages',icon:MessageCircle,permission:'announcements.read'},
   {label:'Documents',to:'/documents',icon:FileText,permission:'documents.read'},
   {label:'Reports',to:'/reports',icon:BarChart3,permission:'reports.read'},
   {label:'Audit controls',to:'/audit',icon:ClipboardCheck,permission:'settings.manage'},
@@ -88,6 +90,7 @@ function Shell({user,setUser,permissions,children}) {
   const [open,setOpen]=useState(false);const navigate=useNavigate();
   const [searchTerm,setSearchTerm]=useState('');const [searchMatches,setSearchMatches]=useState([]);const [searchOpen,setSearchOpen]=useState(false);const [searchBusy,setSearchBusy]=useState(false);const [searchError,setSearchError]=useState('');
   const [notifications,setNotifications]=useState([]);const [notificationsOpen,setNotificationsOpen]=useState(false);const [notificationError,setNotificationError]=useState('');
+  const [notificationPreferences,setNotificationPreferences]=useState(null);const [preferencesOpen,setPreferencesOpen]=useState(false);
   const searchRoot=useRef(null);
   useEffect(()=>{
     let active=true;
@@ -125,9 +128,13 @@ function Shell({user,setUser,permissions,children}) {
             const events=buffer.split(/\r?\n\r?\n/);
             buffer=events.pop()||'';
             for(const event of events){
-              if(!event.split(/\r?\n/).some(line=>line.trim()==='event: notification'))continue;
               const data=event.split(/\r?\n/).find(line=>line.startsWith('data: '));
               if(!data)continue;
+              if(event.split(/\r?\n/).some(line=>line.trim()==='event: community')){
+                window.dispatchEvent(new CustomEvent('dreams-community',{detail:JSON.parse(data.slice(6))}));
+                continue;
+              }
+              if(!event.split(/\r?\n/).some(line=>line.trim()==='event: notification'))continue;
               const notification=JSON.parse(data.slice(6));
               setNotifications(current=>[notification,...current.filter(item=>item.id!==notification.id)].slice(0,100));
               window.dispatchEvent(new CustomEvent('dreams-notification',{detail:notification}));
@@ -168,6 +175,11 @@ function Shell({user,setUser,permissions,children}) {
       setNotifications(current=>current.map(item=>({...item,read:true})));
     }catch(error){setNotificationError(error.message)}
   }
+  async function toggleNotificationPreference(key){
+    const updated={...notificationPreferences,[key]:!notificationPreferences[key]};
+    try{const saved=await api('/notifications/preferences',{method:'PATCH',body:JSON.stringify({[key]:updated[key]})});setNotificationPreferences(saved)}
+    catch(error){setNotificationError(error.message)}
+  }
   const mobileNav=nav.filter(item=>['/','/pos','/orders','/inventory'].includes(item.to)&&permissions.includes(item.permission));
   return <div className="shell">
     {open&&<button className="sidebar-backdrop" aria-label="Close navigation" onClick={()=>setOpen(false)}/>}
@@ -185,11 +197,12 @@ function Shell({user,setUser,permissions,children}) {
           </div>}
         </div>
         <div className="notification-menu">
-          <button type="button" className="icon-btn notification-trigger" aria-label={`Notifications${notifications.some(item=>!item.read)?`, ${notifications.filter(item=>!item.read).length} unread`:''}`} aria-expanded={notificationsOpen} onClick={openNotifications}><Bell size={19}/>{notifications.some(item=>!item.read)&&<i/>}</button>
+          <button type="button" className="icon-btn notification-trigger" aria-label={`Notifications${notifications.some(item=>!item.read)?`, ${notifications.filter(item=>!item.read).length} unread`:''}`} aria-expanded={notificationsOpen} onClick={openNotifications}><Bell size={19}/>{notifications.some(item=>!item.read)&&<i>{notifications.filter(item=>!item.read).length}</i>}</button>
           {notificationsOpen&&<section className="notification-popover" aria-label="Notifications">
-            <header><strong>Notifications</strong><button type="button" className="text-button" onClick={markAllNotificationsRead}>Mark all read</button></header>
+            <header><strong>Notifications</strong><div><button type="button" className="text-button" onClick={async()=>{try{setNotificationPreferences(await api('/notifications/preferences'));setPreferencesOpen(value=>!value)}catch(error){setNotificationError(error.message)}}}>Preferences</button><button type="button" className="text-button" onClick={markAllNotificationsRead}>Mark all read</button></div></header>
             {notificationError&&<p className="notification-error" role="alert">{notificationError}</p>}
             {'Notification' in window&&<small className="notification-permission">{Notification.permission==='granted'?'Desktop alerts enabled':Notification.permission==='denied'?'Enable alerts in your browser settings':'Allow browser alerts from this device'}</small>}
+            {preferencesOpen&&notificationPreferences&&<div className="notification-preferences">{[['mentions','Mentions'],['replies','Comment replies'],['messages','Private messages'],['announcements','Announcements'],['reactions','Reactions']].map(([key,label])=><label key={key}><input type="checkbox" checked={notificationPreferences[key]!==false} onChange={()=>toggleNotificationPreference(key)}/>{label}</label>)}</div>}
             <div className="notification-items">{notifications.length?notifications.map(item=><button type="button" key={item.id} className={`notification-item${item.read?'':' unread'}`} onClick={()=>openNotification(item)}><strong>{item.title}</strong><span>{item.body}</span><small>{new Date(item.createdAt).toLocaleString()}</small></button>):<p className="notification-empty">You’re all caught up.</p>}</div>
           </section>}
         </div>
@@ -729,7 +742,7 @@ function Calendar(){
   </>;
 }
 
-function Announcements(){
+function LegacyAnnouncements(){
   const [rows,setRows]=useState([]);const [show,setShow]=useState(false);const [editing,setEditing]=useState(null);const [showArchived,setShowArchived]=useState(false);
   const [form,setForm]=useState({title:'',body:''});const [replyDrafts,setReplyDrafts]=useState({});const [replyParents,setReplyParents]=useState({});
   const [replyEditing,setReplyEditing]=useState(null);const [replyText,setReplyText]=useState('');
@@ -1273,7 +1286,7 @@ function App(){
     ['/', 'dashboard.read', <Dashboard/>],['/pos','pos.use',<POS/>],['/inventory','inventory.read',<Inventory/>],
     ['/transfers','transfers.read',<Transfers/>],['/orders','orders.read',<Orders/>],['/customers','customers.read',<Customers/>],
     ['/finance','finance.read',<Finance/>],['/accounting','finance.read',<Accounting/>],['/employees','employees.read',<Employees/>],['/calendar','calendar.read',<Calendar/>],
-    ['/tasks','tasks.read',<Tasks/>],['/announcements','announcements.read',<Announcements/>],['/documents','documents.read',<Documents/>],
+    ['/tasks','tasks.read',<Tasks/>],['/announcements','announcements.read',<Announcements api={api}/>],['/messages','announcements.read',<Messages api={api}/>],['/documents','documents.read',<Documents/>],
     ['/reports','reports.read',<Reports/>],['/receipts','receipts.read',<Receipts/>],['/audit','settings.manage',<AuditControls/>],
     ['/stock-adjustments','stock-adjustments.read',<StockAdjustments/>],
     ['/stocktaking','stocktaking.read',<Stocktaking/>],['/returns','finance.read',<Returns/>],['/refunds','finance.read',<Refunds/>],

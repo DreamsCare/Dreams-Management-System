@@ -29,7 +29,7 @@ const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 10 * 1024 * 1024 },
   fileFilter: (req, file, cb) => {
-    const allowed = ['application/pdf', 'image/jpeg', 'image/png', 'text/plain', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'];
+    const allowed = ['application/pdf', 'image/jpeg', 'image/png', 'text/plain', 'application/msword', 'application/vnd.ms-excel', 'application/vnd.ms-powerpoint', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'application/vnd.openxmlformats-officedocument.presentationml.presentation'];
     cb(allowed.includes(file.mimetype) ? null : new Error('Unsupported document type'), allowed.includes(file.mimetype));
   }
 });
@@ -85,7 +85,7 @@ let dbUpdatedAt = stored.rows[0].updated_at;
 let stateRevision = 0;
 let persistenceBlocked = false;
 if (!Array.isArray(db.paymentMethods)) db.paymentMethods = [];
-for (const key of ['rolePermissions', 'events', 'announcements', 'tasks', 'locations', 'products', 'cartons', 'users', 'documents', 'notifications']) {
+for (const key of ['rolePermissions', 'events', 'announcements', 'tasks', 'locations', 'products', 'cartons', 'users', 'documents', 'notifications', 'chatConversations', 'chatPresence', 'notificationPreferences', 'communityAttachments']) {
   if (!Array.isArray(db[key])) db[key] = [];
 }
 for (const user of db.users) {
@@ -102,6 +102,9 @@ async function reloadRuntimeState() {
   const current = await database.query('SELECT state, updated_at::text AS updated_at FROM dreams_runtime_state WHERE id = 1');
   if (!current.rowCount) throw new Error('The PostgreSQL runtime-state row is missing.');
   db = current.rows[0].state;
+  for (const key of ['chatConversations', 'chatPresence', 'notificationPreferences', 'communityAttachments', 'notifications', 'announcements']) {
+    if (!Array.isArray(db[key])) db[key] = [];
+  }
   dbUpdatedAt = current.rows[0].updated_at;
   stateRevision += 1;
 }
@@ -462,6 +465,7 @@ function validateOrderCredit(order) {
 const app = express();
 const deletionSubscribers = new Set();
 const notificationSubscribers = new Map();
+const chatPresence = new Map();
 let deletionListener;
 let deletionReconnectTimer;
 let deletionListenerConnecting = false;
@@ -493,10 +497,26 @@ function broadcastNotification(notification) {
   }
 }
 
-function createNotification(userId, title, body, announcementId) {
+function broadcastCommunityUpdate(payload) {
+  const message = `event: community\ndata: ${JSON.stringify(payload)}\n\n`;
+  for (const subscribers of notificationSubscribers.values()) {
+    for (const response of subscribers) {
+      try {
+        response.write(message);
+      } catch (error) {
+        console.error('Could not deliver a live community update:', error);
+        subscribers.delete(response);
+      }
+    }
+  }
+}
+
+function createNotification(userId, title, body, announcementId, href = '/announcements', category = 'announcements') {
+  const preference = (db.notificationPreferences || []).find(entry => entry.userId === userId);
+  if (preference?.[category] === false) return null;
   const notification = {
-    id: id('NOTIF'), userId, title, body, announcementId,
-    href: '/announcements', read: false, createdAt: new Date().toISOString()
+    id: id('NOTIF'), userId, title, body, announcementId, category,
+    href, read: false, createdAt: new Date().toISOString()
   };
   db.notifications.push(notification);
   return notification;
@@ -636,7 +656,7 @@ app.use((req, res, next) => {
   let endPromise;
   res.end = function (...args) {
     if (endPromise) return endPromise;
-    if (req.user && !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+    if (req.user && req.path !== '/api/chat/presence' && !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
       const location = req.body?.locationId || req.body?.fromLocationId || req.body?.toLocationId || req.query?.locationId || req.user.locationId || null;
       db.audit.push({
         id: id('ACT'), userId: req.user.id, type: 'API_ACTIVITY',
@@ -646,7 +666,12 @@ app.use((req, res, next) => {
       });
       save();
     }
-    endPromise = Promise.resolve(latestSave).then(() => originalEnd.apply(res, args)).catch(error => {
+    endPromise = Promise.resolve(latestSave).then(() => {
+      if (res.statusCode < 400 && req.path !== '/api/chat/presence' && /^\/api\/(announcements|chat)(\/|$)/.test(req.path)) {
+        broadcastCommunityUpdate({ path: req.path, userId: req.user.id });
+      }
+      return originalEnd.apply(res, args);
+    }).catch(error => {
       console.error('Request could not be completed because persistence failed:', error);
       if (res.headersSent) return originalEnd.apply(res, args);
       res.statusCode = 503;
@@ -730,6 +755,23 @@ app.post('/api/notifications/read-all', (req, res) => {
   save();
   res.json({ message: 'Notifications marked as read' });
 });
+app.get('/api/notifications/preferences', (req, res) => {
+  const saved = (db.notificationPreferences || []).find(entry => entry.userId === req.user.id) || {};
+  res.json({ mentions: true, replies: true, messages: true, announcements: true, reactions: true, ...saved });
+});
+app.patch('/api/notifications/preferences', (req, res) => {
+  const allowed = ['mentions', 'replies', 'messages', 'announcements', 'reactions'];
+  let preference = (db.notificationPreferences || []).find(entry => entry.userId === req.user.id);
+  if (!preference) {
+    preference = { userId: req.user.id };
+    db.notificationPreferences.push(preference);
+  }
+  for (const key of allowed) {
+    if (typeof req.body[key] === 'boolean') preference[key] = req.body[key];
+  }
+  save();
+  res.json({ mentions: true, replies: true, messages: true, announcements: true, reactions: true, ...preference });
+});
 app.get('/api/search', (req, res) => {
   const query = String(req.query.q || '').trim().toLocaleLowerCase().slice(0, 100);
   if (query.length < 2) return res.json([]);
@@ -793,6 +835,7 @@ app.use('/api', (req, res, next) => {
   else if (/^\/tasks(\/|$)/.test(route)) required = ['tasks.read'];
   else if (/^\/projects(\/|$)/.test(route)) required = ['projects.read'];
   else if (/^\/announcements(\/|$)/.test(route)) required = ['announcements.read'];
+  else if (/^\/(chat|community)(\/|$)/.test(route)) required = ['announcements.read'];
   else if (/^\/documents(\/|$)/.test(route)) required = ['documents.read'];
   else if (/^\/reports(\/|$)/.test(route)) required = ['reports.read'];
   else if (/^\/(price-history|customer-pricing)(\/|$)/.test(route)) required = ['pricing.read'];
@@ -1986,14 +2029,38 @@ app.delete('/api/events/:id', (req, res) => {
   save(); audit(req, 'EVENT_ARCHIVED', event.id);
   res.json(event);
 });
-app.get('/api/announcements', (req, res) => res.json(db.announcements.filter(announcement => req.query.includeArchived === 'true' || !announcement.archivedAt).map(announcement => ({
-  ...announcement,
-  replies: Array.isArray(announcement.replies) ? announcement.replies : []
-}))));
+app.get('/api/announcements', (req, res) => res.json(db.announcements
+  .filter(announcement => req.query.includeArchived === 'true' || !announcement.archivedAt)
+  .map(announcement => {
+    const votes = Array.isArray(announcement.votes) ? announcement.votes : [];
+    const options = announcement.options || [];
+    return {
+      ...announcement,
+      replies: Array.isArray(announcement.replies) ? announcement.replies : [],
+      reactions: Array.isArray(announcement.reactions) ? announcement.reactions : [],
+      readBy: Array.isArray(announcement.readBy) ? announcement.readBy : [],
+      bookmarkedBy: Array.isArray(announcement.bookmarkedBy) ? announcement.bookmarkedBy : [],
+      votes: announcement.anonymous ? [] : votes,
+      voteCounts: options.map((_, optionIndex) => votes.filter(vote => vote.optionIndex === optionIndex).length),
+      hasVoted: votes.some(vote => vote.userId === req.user.id)
+    };
+  })));
 function createAnnouncementNotifications(title, body, announcementId, excludedUserId = null) {
   return db.users
     .filter(user => user.active !== false && !user.archivedAt && user.id !== excludedUserId)
-    .map(user => createNotification(user.id, title, body, announcementId));
+    .map(user => createNotification(user.id, title, body, announcementId))
+    .filter(Boolean);
+}
+function ownedCommunityAttachments(attachments, userId, existing = []) {
+  if (!Array.isArray(attachments) || attachments.length > 5) return null;
+  const result = [];
+  for (const attachment of attachments) {
+    const stored = db.communityAttachments.find(file => file.filename === attachment?.filename && file.uploadedBy === userId)
+      || existing.find(file => file.filename === attachment?.filename);
+    if (!stored) return null;
+    result.push({ ...stored, url: `/api/community/attachments/${stored.filename}` });
+  }
+  return result;
 }
 function deliverAnnouncementNotifications(notifications) {
   notifications.forEach(broadcastNotification);
@@ -2004,9 +2071,29 @@ function deliverAnnouncementNotifications(notifications) {
 app.post('/api/announcements', (req, res) => {
   const title = String(req.body.title || '').trim();
   const body = String(req.body.body || '').trim();
+  const type = ['announcement', 'question', 'poll'].includes(req.body.type) ? req.body.type : 'announcement';
   if (!title || !body) return res.status(400).json({ error: 'Announcement title and message are required' });
-  const announcement = { id: id('ANN'), title, body, published_name: db.users.find(u => u.id === req.user.id)?.name || 'Management', published_by: req.user.id, published_at: new Date().toISOString(), replies: [] };
-  const notifications = createAnnouncementNotifications(`New announcement: ${title}`, body, announcement.id);
+  const options = Array.isArray(req.body.options) ? req.body.options.map(option => String(option || '').trim()).filter(Boolean) : [];
+  if (type === 'poll' && (options.length < 2 || options.length > 10 || new Set(options.map(option => option.toLowerCase())).size !== options.length)) {
+    return res.status(400).json({ error: 'Polls need 2–10 unique answer choices' });
+  }
+  const deadline = req.body.deadline ? new Date(req.body.deadline) : null;
+  if (type === 'poll' && deadline && Number.isNaN(deadline.getTime())) return res.status(400).json({ error: 'Enter a valid poll deadline' });
+  const attachments = ownedCommunityAttachments(req.body.attachments || [], req.user.id);
+  if (!attachments) return res.status(400).json({ error: 'One or more attachments are invalid or were uploaded by another employee' });
+  const announcement = {
+    id: id('ANN'), type, title, body, published_name: db.users.find(u => u.id === req.user.id)?.name || 'Management',
+    published_by: req.user.id, published_at: new Date().toISOString(), important: type === 'announcement' && req.body.important === true, replies: [],
+    reactions: [], readBy: [req.user.id], bookmarkedBy: [], attachments
+  };
+  if (type === 'poll') Object.assign(announcement, { options, anonymous: req.body.anonymous === true, deadline: deadline?.toISOString() || null, votes: [] });
+  const notifications = createAnnouncementNotifications(`${announcement.important ? 'Important notice' : 'New announcement'}: ${title}`, body, announcement.id);
+  for (const employee of db.users.filter(user => user.active !== false && !user.archivedAt && user.id !== req.user.id)) {
+    if (body.toLocaleLowerCase().includes(`@${String(employee.name || '').toLocaleLowerCase()}`)) {
+      const notification = createNotification(employee.id, 'You were mentioned', `${announcement.published_name}: ${title}`, announcement.id, '/announcements', 'mentions');
+      if (notification) notifications.push(notification);
+    }
+  }
   db.announcements.push(announcement); save(); audit(req, 'ANNOUNCEMENT_PUBLISHED', announcement.id);
   void latestSave.then(() => deliverAnnouncementNotifications(notifications)).catch(error => {
     console.error('Announcement notifications were not delivered because the announcement could not be saved:', error);
@@ -2020,7 +2107,24 @@ app.patch('/api/announcements/:id', (req, res) => {
   const title = String(req.body.title ?? announcement.title).trim();
   const body = String(req.body.body ?? announcement.body).trim();
   if (!title || !body) return res.status(400).json({ error: 'Announcement title and message are required' });
-  Object.assign(announcement, { title, body, edited_at: new Date().toISOString() });
+  const options = req.body.options === undefined ? announcement.options : Array.isArray(req.body.options) ? req.body.options.map(option => String(option || '').trim()).filter(Boolean) : [];
+  if (announcement.type === 'poll' && (options.length < 2 || options.length > 10 || new Set(options.map(option => option.toLowerCase())).size !== options.length)) {
+    return res.status(400).json({ error: 'Polls need 2–10 unique answer choices' });
+  }
+  const deadline = req.body.deadline ? new Date(req.body.deadline) : null;
+  if (announcement.type === 'poll' && deadline && Number.isNaN(deadline.getTime())) return res.status(400).json({ error: 'Enter a valid poll deadline' });
+  if (announcement.type === 'poll' && (announcement.votes || []).length
+    && (JSON.stringify(options) !== JSON.stringify(announcement.options) || (req.body.anonymous !== undefined && req.body.anonymous !== announcement.anonymous))) {
+    return res.status(409).json({ error: 'Poll choices and anonymity cannot be changed after voting begins' });
+  }
+  const attachments = req.body.attachments === undefined ? announcement.attachments || [] : ownedCommunityAttachments(req.body.attachments, req.user.id, announcement.attachments || []);
+  if (!attachments) return res.status(400).json({ error: 'One or more attachments are invalid or were uploaded by another employee' });
+  Object.assign(announcement, {
+    title, body, options, attachments,
+    important: req.body.important === true,
+    ...(announcement.type === 'poll' ? { deadline: deadline?.toISOString() || null, anonymous: req.body.anonymous === true } : {}),
+    edited_at: new Date().toISOString()
+  });
   save(); audit(req, 'ANNOUNCEMENT_EDITED', announcement.id);
   res.json(announcement);
 });
@@ -2038,7 +2142,19 @@ app.post('/api/announcements/:id/replies', (req, res) => {
     createdAt: new Date().toISOString()
   };
   replies.push(reply);
-  const notifications = createAnnouncementNotifications(`New reply: ${announcement.title}`, `${reply.authorName}: ${body}`, announcement.id, req.user.id);
+  const parentReply = parentReplyId && replies.find(entry => entry.id === parentReplyId);
+  const recipients = new Set([parentReply?.authorId || announcement.published_by].filter(userId => userId && userId !== req.user.id));
+  const notifications = [];
+  for (const user of db.users.filter(entry => entry.active !== false && !entry.archivedAt && entry.id !== req.user.id)) {
+    const mentioned = body.toLocaleLowerCase().includes(`@${String(user.name || '').toLocaleLowerCase()}`);
+    if (mentioned) {
+      const notification = createNotification(user.id, 'You were mentioned', `${reply.authorName}: ${body}`, announcement.id, '/announcements', 'mentions');
+      if (notification) notifications.push(notification);
+    } else if (recipients.has(user.id)) {
+      const notification = createNotification(user.id, `New reply: ${announcement.title}`, `${reply.authorName}: ${body}`, announcement.id, '/announcements', 'replies');
+      if (notification) notifications.push(notification);
+    }
+  }
   save(); audit(req, 'ANNOUNCEMENT_REPLIED', announcement.id, { replyId: reply.id });
   void latestSave.then(() => deliverAnnouncementNotifications(notifications)).catch(error => {
     console.error('Reply notifications were not delivered because the reply could not be saved:', error);
@@ -2056,6 +2172,225 @@ app.patch('/api/announcements/:id/replies/:replyId', (req, res) => {
   Object.assign(reply, { body, editedAt: new Date().toISOString() });
   save(); audit(req, 'ANNOUNCEMENT_REPLY_EDITED', announcement.id, { replyId: reply.id });
   res.json(reply);
+});
+
+app.patch('/api/announcements/:id/pin', (req, res) => {
+  const announcement = db.announcements.find(entry => entry.id === req.params.id);
+  if (!announcement) return res.status(404).json({ error: 'Announcement not found' });
+  if (!canManageSettings(req.user)) return res.status(403).json({ error: 'Only an authorized manager can pin announcements' });
+  announcement.pinnedAt = announcement.pinnedAt ? null : new Date().toISOString();
+  announcement.pinnedBy = announcement.pinnedAt ? req.user.id : null;
+  save();
+  res.json(announcement);
+});
+app.patch('/api/announcements/:id/bookmark', (req, res) => {
+  const announcement = db.announcements.find(entry => entry.id === req.params.id);
+  if (!announcement) return res.status(404).json({ error: 'Announcement not found' });
+  announcement.bookmarkedBy = Array.isArray(announcement.bookmarkedBy) ? announcement.bookmarkedBy : [];
+  const index = announcement.bookmarkedBy.indexOf(req.user.id);
+  if (index >= 0) announcement.bookmarkedBy.splice(index, 1);
+  else announcement.bookmarkedBy.push(req.user.id);
+  save();
+  res.json({ bookmarked: index < 0 });
+});
+app.post('/api/announcements/:id/read', (req, res) => {
+  const announcement = db.announcements.find(entry => entry.id === req.params.id);
+  if (!announcement) return res.status(404).json({ error: 'Announcement not found' });
+  announcement.readBy = Array.isArray(announcement.readBy) ? announcement.readBy : [];
+  if (!announcement.readBy.includes(req.user.id)) announcement.readBy.push(req.user.id);
+  save();
+  res.json({ readCount: announcement.readBy.length });
+});
+app.post('/api/announcements/:id/reactions', (req, res) => {
+  const announcement = db.announcements.find(entry => entry.id === req.params.id);
+  if (!announcement) return res.status(404).json({ error: 'Announcement not found' });
+  const emoji = String(req.body.emoji || '');
+  if (!['👍', '❤️', '😂', '👏', '😮', '😢'].includes(emoji)) return res.status(400).json({ error: 'Choose a supported reaction' });
+  announcement.reactions = Array.isArray(announcement.reactions) ? announcement.reactions : [];
+  const existing = announcement.reactions.findIndex(reaction => reaction.userId === req.user.id && reaction.emoji === emoji);
+  if (existing >= 0) announcement.reactions.splice(existing, 1);
+  else announcement.reactions.push({ userId: req.user.id, emoji });
+  if (existing < 0 && announcement.published_by !== req.user.id) {
+    const notification = createNotification(announcement.published_by, 'Someone reacted to your post', `${db.users.find(user => user.id === req.user.id)?.name || 'An employee'} reacted ${emoji}`, announcement.id, '/announcements', 'reactions');
+    if (notification) broadcastNotification(notification);
+  }
+  save();
+  res.json(announcement.reactions);
+});
+app.post('/api/announcements/:id/votes', (req, res) => {
+  const announcement = db.announcements.find(entry => entry.id === req.params.id && entry.type === 'poll');
+  if (!announcement) return res.status(404).json({ error: 'Poll not found' });
+  if (announcement.deadline && new Date(announcement.deadline) <= new Date()) return res.status(409).json({ error: 'Voting for this poll has closed' });
+  const optionIndex = Number(req.body.optionIndex);
+  if (!Number.isInteger(optionIndex) || optionIndex < 0 || optionIndex >= (announcement.options || []).length) return res.status(400).json({ error: 'Select a valid poll choice' });
+  announcement.votes = Array.isArray(announcement.votes) ? announcement.votes : [];
+  if (announcement.votes.some(vote => vote.userId === req.user.id)) return res.status(409).json({ error: 'You have already voted in this poll' });
+  announcement.votes.push({ userId: req.user.id, optionIndex, createdAt: new Date().toISOString() });
+  save();
+  res.json({ success: true });
+});
+app.post('/api/announcements/:id/replies/:replyId/reactions', (req, res) => {
+  const announcement = db.announcements.find(entry => entry.id === req.params.id);
+  if (!announcement) return res.status(404).json({ error: 'Announcement not found' });
+  const reply = (announcement.replies || []).find(entry => entry.id === req.params.replyId);
+  if (!reply) return res.status(404).json({ error: 'Comment not found' });
+  const emoji = String(req.body.emoji || '');
+  if (!['👍', '❤️', '😂', '👏', '😮', '😢'].includes(emoji)) return res.status(400).json({ error: 'Choose a supported reaction' });
+  reply.reactions = Array.isArray(reply.reactions) ? reply.reactions : [];
+  const existing = reply.reactions.findIndex(reaction => reaction.userId === req.user.id && reaction.emoji === emoji);
+  if (existing >= 0) reply.reactions.splice(existing, 1);
+  else reply.reactions.push({ userId: req.user.id, emoji });
+  if (existing < 0 && reply.authorId !== req.user.id) {
+    const notification = createNotification(reply.authorId, 'Someone reacted to your comment', `${db.users.find(user => user.id === req.user.id)?.name || 'An employee'} reacted ${emoji}`, announcement.id, '/announcements', 'reactions');
+    if (notification) broadcastNotification(notification);
+  }
+  save();
+  res.json(reply.reactions);
+});
+
+app.post('/api/community/attachments', upload.single('file'), async (req, res, next) => {
+  if (!hasPermission(req.user, 'announcements.read')) return res.status(403).json({ error: 'You do not have permission to attach files' });
+  if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
+  const filename = `${randomBytes(16).toString('hex')}${path.extname(req.file.originalname).toLowerCase()}`;
+  const attachment = { filename, originalName: path.basename(req.file.originalname), mimetype: req.file.mimetype, size: req.file.size, uploadedBy: req.user.id };
+  try {
+    await database.query('INSERT INTO dreams_runtime_files (filename, content, content_type, original_name) VALUES ($1, $2, $3, $4)', [filename, req.file.buffer, req.file.mimetype, attachment.originalName]);
+    db.communityAttachments.push(attachment);
+    save();
+    res.status(201).json({ ...attachment, url: `/api/community/attachments/${filename}` });
+  } catch (error) {
+    next(error);
+  }
+});
+app.get('/api/community/attachments/:filename', async (req, res, next) => {
+  const filename = path.basename(req.params.filename);
+  const exists = db.announcements.some(post => (post.attachments || []).some(file => file.filename === filename))
+    || db.chatConversations.some(conversation => conversation.memberIds.includes(req.user.id)
+      && (conversation.messages || []).some(message => (message.attachments || []).some(file => file.filename === filename)));
+  if (!exists) return res.status(404).json({ error: 'Attachment not found' });
+  try {
+    const result = await database.query('SELECT content, content_type, original_name FROM dreams_runtime_files WHERE filename = $1', [filename]);
+    if (!result.rowCount) return res.status(404).json({ error: 'Attachment file not found' });
+    res.type(result.rows[0].content_type).attachment(result.rows[0].original_name).send(result.rows[0].content);
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get('/api/chat/people', (req, res) => {
+  res.json(db.users.filter(user => user.active !== false && !user.archivedAt && user.id !== req.user.id && canAccessLocation(req.user, user.locationId))
+    .map(user => ({ id: user.id, name: user.name, role: user.role })));
+});
+app.get('/api/chat/presence', (req, res) => {
+  const now = Date.now();
+  res.json(db.users.filter(user => user.active !== false && !user.archivedAt && canAccessLocation(req.user, user.locationId))
+    .map(user => {
+      const presence = chatPresence.get(user.id);
+      return { userId: user.id, name: user.name, online: !!presence && now - new Date(presence.lastSeenAt).getTime() < 45000, typing: !!presence && presence.typingUntil > now, conversationId: presence?.conversationId || null };
+    }));
+});
+app.post('/api/chat/presence', (req, res) => {
+  const conversationId = req.body.conversationId || null;
+  if (conversationId && !db.chatConversations.some(conversation => conversation.id === conversationId && conversation.memberIds.includes(req.user.id))) {
+    return res.status(404).json({ error: 'Conversation not found' });
+  }
+  chatPresence.set(req.user.id, {
+    userId: req.user.id, lastSeenAt: new Date().toISOString(),
+    conversationId, typingUntil: req.body.typing ? Date.now() + 5000 : 0
+  });
+  res.json({ success: true });
+});
+app.get('/api/chat/conversations', (req, res) => {
+  const conversations = db.chatConversations.filter(entry => entry.memberIds.includes(req.user.id));
+  res.json(conversations.map(conversation => {
+    const members = conversation.memberIds.map(userId => db.users.find(user => user.id === userId)).filter(Boolean).map(user => ({ id: user.id, name: user.name, role: user.role }));
+    const messages = conversation.messages || [];
+    return {
+      id: conversation.id, title: conversation.title, isGroup: conversation.isGroup, members,
+      createdAt: conversation.createdAt, lastMessage: messages[messages.length - 1] || null,
+      unreadCount: messages.filter(message => message.authorId !== req.user.id && !(message.readBy || []).includes(req.user.id)).length
+    };
+  }).sort((a, b) => String(b.lastMessage?.createdAt || b.createdAt).localeCompare(String(a.lastMessage?.createdAt || a.createdAt))));
+});
+app.post('/api/chat/conversations', (req, res) => {
+  const memberIds = [...new Set([req.user.id, ...(Array.isArray(req.body.memberIds) ? req.body.memberIds.map(String) : [])])];
+  if (memberIds.length < 2 || memberIds.length > 30) return res.status(400).json({ error: 'Select between 1 and 29 colleagues' });
+  const members = memberIds.map(userId => db.users.find(user => user.id === userId && user.active !== false && !user.archivedAt));
+  if (members.some(user => !user || !canAccessLocation(req.user, user.locationId))) return res.status(400).json({ error: 'One or more selected colleagues are unavailable' });
+  const isGroup = memberIds.length > 2 || req.body.isGroup === true;
+  if (!isGroup) {
+    const existing = db.chatConversations.find(conversation => !conversation.isGroup && conversation.memberIds.length === 2 && memberIds.every(userId => conversation.memberIds.includes(userId)));
+    if (existing) return res.json(existing);
+  }
+  const conversation = {
+    id: id('CHAT'), title: isGroup ? String(req.body.title || '').trim().slice(0, 100) : '',
+    isGroup, memberIds, createdBy: req.user.id, createdAt: new Date().toISOString(), messages: []
+  };
+  if (isGroup && !conversation.title) return res.status(400).json({ error: 'Enter a name for the group conversation' });
+  db.chatConversations.push(conversation);
+  const notifications = memberIds.filter(userId => userId !== req.user.id)
+    .map(userId => createNotification(userId, 'You were added to a conversation', isGroup ? conversation.title : db.users.find(user => user.id === req.user.id)?.name || 'A colleague', null, `/messages?conversation=${conversation.id}`, 'messages'))
+    .filter(Boolean);
+  save();
+  notifications.forEach(broadcastNotification);
+  res.status(201).json(conversation);
+});
+app.get('/api/chat/conversations/:id/messages', (req, res) => {
+  const conversation = db.chatConversations.find(entry => entry.id === req.params.id && entry.memberIds.includes(req.user.id));
+  if (!conversation) return res.status(404).json({ error: 'Conversation not found' });
+  let changed = false;
+  for (const message of conversation.messages || []) {
+    if (message.authorId === req.user.id) continue;
+    message.deliveredTo = Array.isArray(message.deliveredTo) ? message.deliveredTo : [];
+    message.readBy = Array.isArray(message.readBy) ? message.readBy : [];
+    if (!message.deliveredTo.includes(req.user.id)) { message.deliveredTo.push(req.user.id); changed = true; }
+    if (!message.readBy.includes(req.user.id)) { message.readBy.push(req.user.id); changed = true; }
+  }
+  if (changed) save();
+  res.json(conversation.messages || []);
+});
+app.post('/api/chat/conversations/:id/messages', (req, res) => {
+  const conversation = db.chatConversations.find(entry => entry.id === req.params.id && entry.memberIds.includes(req.user.id));
+  if (!conversation) return res.status(404).json({ error: 'Conversation not found' });
+  const body = String(req.body.body || '').trim();
+  const attachments = ownedCommunityAttachments(req.body.attachments || [], req.user.id);
+  if (!attachments) return res.status(400).json({ error: 'One or more attachments are invalid or were uploaded by another employee' });
+  if (!body && !attachments.length) return res.status(400).json({ error: 'Enter a message or attach a file' });
+  const replyTo = req.body.replyTo || null;
+  if (replyTo && !(conversation.messages || []).some(message => message.id === replyTo)) return res.status(400).json({ error: 'The message you are replying to no longer exists' });
+  const message = {
+    id: id('MSG'), body, attachments, replyTo, authorId: req.user.id,
+    authorName: db.users.find(user => user.id === req.user.id)?.name || 'Employee',
+    createdAt: new Date().toISOString(), deliveredTo: [req.user.id], readBy: [req.user.id], reactions: []
+  };
+  conversation.messages = Array.isArray(conversation.messages) ? conversation.messages : [];
+  conversation.messages.push(message);
+  const notifications = conversation.memberIds.filter(userId => userId !== req.user.id).map(userId => {
+    const target = db.users.find(user => user.id === userId);
+    const mentioned = target && body.toLocaleLowerCase().includes(`@${String(target.name || '').toLocaleLowerCase()}`);
+    return createNotification(userId, mentioned ? 'You were mentioned in chat' : `Message from ${message.authorName}`, mentioned ? body : body || 'Sent an attachment', null, `/messages?conversation=${conversation.id}`, mentioned ? 'mentions' : 'messages');
+  }).filter(Boolean);
+  save();
+  notifications.forEach(broadcastNotification);
+  res.status(201).json(message);
+});
+app.post('/api/chat/conversations/:id/messages/:messageId/reactions', (req, res) => {
+  const conversation = db.chatConversations.find(entry => entry.id === req.params.id && entry.memberIds.includes(req.user.id));
+  if (!conversation) return res.status(404).json({ error: 'Conversation not found' });
+  const message = (conversation.messages || []).find(entry => entry.id === req.params.messageId);
+  if (!message) return res.status(404).json({ error: 'Message not found' });
+  const emoji = String(req.body.emoji || '');
+  if (!['👍', '❤️', '😂', '👏', '😮', '😢'].includes(emoji)) return res.status(400).json({ error: 'Choose a supported reaction' });
+  message.reactions = Array.isArray(message.reactions) ? message.reactions : [];
+  const existing = message.reactions.findIndex(reaction => reaction.userId === req.user.id && reaction.emoji === emoji);
+  if (existing >= 0) message.reactions.splice(existing, 1);
+  else message.reactions.push({ userId: req.user.id, emoji });
+  if (existing < 0 && message.authorId !== req.user.id) {
+    const notification = createNotification(message.authorId, 'Someone reacted to your message', `${db.users.find(user => user.id === req.user.id)?.name || 'An employee'} reacted ${emoji}`, null, `/messages?conversation=${conversation.id}`, 'reactions');
+    if (notification) broadcastNotification(notification);
+  }
+  save();
+  res.json(message.reactions);
 });
 
 app.post('/api/documents', upload.single('file'), async (req, res, next) => {
