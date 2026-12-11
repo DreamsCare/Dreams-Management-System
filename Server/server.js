@@ -13,6 +13,7 @@ import pg from 'pg';
 import { parseLegacyCustomerSalesCsv } from './legacy-customer-import.js';
 import { findDuplicateCustomer } from './customer-identity.js';
 import { orderCreditValidationError, outstandingCustomerCredit } from './order-credit.js';
+import { allocateReceiptNumber, initializeReceiptNumberStorage } from './receipt-number.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const legacyUploadDir = path.resolve(__dirname, '..', 'uploads');
@@ -92,6 +93,7 @@ for (const user of db.users) {
 }
 if (db.reservationExpiryHours === undefined) db.reservationExpiryHours = 24;
 if (!db.paymentMethods.length) db.paymentMethods.push(...defaultPaymentMethods());
+await initializeReceiptNumberStorage(database, db.sales);
 let saveQueue = Promise.resolve();
 let latestSave = saveQueue;
 async function reloadRuntimeState() {
@@ -1331,7 +1333,7 @@ app.get('/api/sales', (req, res) => res.json(db.sales.filter(s => canAccessLocat
   ...s, location_name: db.locations.find(l => l.id === s.locationId)?.name, cashier_name: db.users.find(u => u.id === s.cashierId)?.name,
   customer_name: db.customers.find(c => c.id === s.customerId)?.name || ''
 }))));
-app.post('/api/sales', (req, res) => {
+app.post('/api/sales', async (req, res) => {
   releaseExpiredReservations();
   if (!canAccessLocation(req.user, req.body.locationId)) return res.status(403).json({ error: 'You do not have access to this business location' });
   if (!db.locations.find(l => l.id === req.body.locationId)) return res.status(400).json({ error: 'Location not found' });
@@ -1405,6 +1407,14 @@ app.post('/api/sales', (req, res) => {
     const currentCredit = db.sales.filter(s => s.customerId === customer.id).reduce((sum, s) => sum + Number(s.balanceDue || 0), 0);
     if (creditAmount + currentCredit > Number(customer.credit_limit || 0)) return res.status(400).json({ error: 'Credit sale exceeds the customer credit limit' });
   }
+  let receiptNumber;
+  try {
+    const receiptYear = isHistoricalSale ? historicalDate.slice(0, 4) : String(new Date().getFullYear());
+    receiptNumber = await allocateReceiptNumber(database, Number(receiptYear));
+  } catch (error) {
+    console.error('Unable to allocate a unique receipt number:', error);
+    return res.status(500).json({ error: 'A unique receipt number could not be allocated. No sale was completed; please retry.' });
+  }
   if (!isHistoricalSale) {
     for (const [productId, demand] of Object.entries(deductions)) {
       consumeStock(inventoryRow(req.body.locationId, productId), demand);
@@ -1413,7 +1423,7 @@ app.post('/api/sales', (req, res) => {
   const recordedAt = new Date().toISOString();
   const saleCreatedAt = isHistoricalSale ? `${historicalDate}T12:00:00.000Z` : recordedAt;
   const sale = {
-    id: id('SALE'), receipt_number: `RCPT-${isHistoricalSale ? historicalDate.slice(0, 4) : new Date().getFullYear()}-${String(db.sales.length + 1).padStart(5, '0')}`,
+    id: id('SALE'), receipt_number: receiptNumber,
     locationId: req.body.locationId, customerId: req.body.customerId || null, saleType: req.body.saleType,
     locationName: db.locations.find(location => location.id === req.body.locationId)?.name || '',
     customerName: db.customers.find(customer => customer.id === req.body.customerId)?.name || 'Walk-in customer',
